@@ -76,6 +76,15 @@ A non-zero `prop_list_offset` begins with `prop_count: u32` and `props_offset: u
 
 Model references appear as `StringPair` properties where one side equals `"Model"` (case-insensitive) and the other ends with `.scene` (case-insensitive, optionally prefixed by `models|`). `EntityDestructible` entities list `*Parts.scene` before the intact `*.scene`, so `EntityRecord::primary_model_stem` prefers the first stem not ending in `Parts`.
 
+## Coordinate convention
+
+`EntityPlacement` transform matrices (`prop_type == 3`) are stored in right-handed world space (`-X` relative to [`RenderModelTemplate`](pc-model.md) and `ClankBodyTemplate` D3D9 left-handed coordinates, while `+Y` and `+Z` share the same sign):
+
+- In `E2_L1_LOAD_01`, `StartingLocations` sits at `(-144.41, 0.30, 109.90)` and `RoadWorkSign1` sits at `(-118.75, 0.04, 83.46)` in `EntityPlacement`, while the corresponding street draws (`+118.7..+144.3`) and `ClankBodyTemplate` terrain vertices (`+133.58`) sit at `+X` (`+105..+155`). The same X-sign reflection holds across `E1_L1_LOAD_09` (`EP +180.8..+324.6` vs terrain `-317.5`) and `E1_L1_LOAD_07` (`EP +25.2..+150.2` vs terrain `-152.6`).
+- In `Scooby.exe`, `FUN_0040f3a6` and `FUN_005450f2` negate the `X` translation read from the `EntityPlacement` transform pool `DAT_006b9cd0` (`local_30 = -*(float *)(iVar2 + 0x30)`).
+
+Converting a row-major `EntityPlacement` matrix `M` into D3D9 left-handed `RenderModelTemplate` space uses X-axis conjugation `M_lh = S * M * S` where `S = diag(-1, 1, 1, 1)` (`placement_matrix_to_d3d9` / `EntityRecord::d3d9_world_transform`), negating translation X (`-m[12]`) and flipping rotation handedness while preserving `det(M_lh) == det(M)`.
+
 ## 32-byte entity links (`0x470c10`)
 
 Each 32-byte link record (`8 × u32`) at `links_offset + i * 32` connects an output event on `source_entity` to an input action on `target_entity`:

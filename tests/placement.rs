@@ -417,3 +417,29 @@ fn rejects_malformed_entity_placement_inputs() {
         Err(PlacementError::InvalidValueOffset { .. })
     ));
 }
+
+#[test]
+fn placement_matrix_to_d3d9_conjugates_x_axis_and_preserves_determinant() {
+    use back2frights_packfile::assets::placement_matrix_to_d3d9;
+
+    // 90-degree Y rotation + translation (-127.5, 0.25, 100.5) in RH space.
+    let m = [
+        0.0, 0.0, -1.0, 0.0, //
+        0.0, 1.0, 0.0, 0.0, //
+        1.0, 0.0, 0.0, 0.0, //
+        -127.5, 0.25, 100.5, 1.0, //
+    ];
+    let lh = placement_matrix_to_d3d9(m);
+    assert_eq!(
+        lh,
+        [
+            0.0, 0.0, 1.0, 0.0, //
+            0.0, 1.0, 0.0, 0.0, //
+            -1.0, 0.0, 0.0, 0.0, //
+            127.5, 0.25, 100.5, 1.0, //
+        ]
+    );
+    let det = lh[0] * (lh[5] * lh[10] - lh[6] * lh[9]) - lh[1] * (lh[4] * lh[10] - lh[6] * lh[8])
+        + lh[2] * (lh[4] * lh[9] - lh[5] * lh[8]);
+    assert!((det - 1.0).abs() < 1e-6);
+}

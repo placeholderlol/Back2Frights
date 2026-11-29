@@ -5,7 +5,7 @@ use std::{
 
 use back2frights_packfile::{
     Packfile,
-    assets::{HunkFile, Model, Texture2d, TextureFormat},
+    assets::{EntityPlacement, HunkFile, ManifestChain, Model, Texture2d, TextureFormat},
     packfile_name_hash,
 };
 use bytemuck::{Pod, Zeroable};
@@ -22,6 +22,13 @@ pub enum HunkSelector {
     Entry(usize),
     /// Hunk stem resolved as `pc/hunkfiles/{stem}.hnk` via `packfile_name_hash`.
     Hunk(String),
+}
+
+/// Source selector identifying either a `.hnk` hunk or a `.files` manifest chain.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SceneSource {
+    Hunk(HunkSelector),
+    Manifest(String),
 }
 
 impl HunkSelector {
@@ -44,12 +51,31 @@ impl HunkSelector {
     }
 }
 
-/// Options for loading a renderable scene from `Packfile.dat`.
+/// Options for loading a renderable single-model scene from `Packfile.dat`.
 #[derive(Clone, Debug)]
 pub struct SceneLoadOptions {
     pub primary: HunkSelector,
     pub extra: Vec<HunkSelector>,
     pub model_name: Option<String>,
+}
+
+/// Options for loading a full level or region scene via manifests, hunks, and `EntityPlacement`.
+#[derive(Clone, Debug)]
+pub struct LevelLoadOptions {
+    pub primary: SceneSource,
+    pub extra: Vec<SceneSource>,
+    pub locale: Option<String>,
+    pub all_regions: bool,
+}
+
+/// Summary counters returned when assembling a level scene.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct LevelLoadStats {
+    pub hunks_loaded: usize,
+    pub static_region_models: usize,
+    pub placed_instances: usize,
+    pub unique_models_used: usize,
+    pub missing_models: Vec<String>,
 }
 
 /// Summary of a `RenderModelTemplate` found inside loaded hunks.
@@ -155,14 +181,31 @@ pub fn list_hunks_from_packfile(
     primary: &HunkSelector,
     extra: &[HunkSelector],
 ) -> Result<HunkListing, ViewerError> {
+    list_sources_from_packfile(
+        packfile_path,
+        &SceneSource::Hunk(primary.clone()),
+        &extra
+            .iter()
+            .cloned()
+            .map(SceneSource::Hunk)
+            .collect::<Vec<_>>(),
+        None,
+    )
+}
+
+/// List all models and textures in the selected primary and extra sources (hunks or manifests).
+pub fn list_sources_from_packfile(
+    packfile_path: impl AsRef<Path>,
+    primary: &SceneSource,
+    extra: &[SceneSource],
+    locale: Option<&str>,
+) -> Result<HunkListing, ViewerError> {
     let mut archive = Packfile::open(packfile_path)?;
-    let primary_bytes = read_selector_bytes(&mut archive, primary)?;
-    let mut extra_bytes = Vec::with_capacity(extra.len());
-    for sel in extra {
-        extra_bytes.push(read_selector_bytes(&mut archive, sel)?);
-    }
-    let extra_refs: Vec<&[u8]> = extra_bytes.iter().map(Vec::as_slice).collect();
-    list_hunks_from_bytes(&primary_bytes, &extra_refs)
+    let resolved = resolve_sources(&mut archive, primary, extra, locale)?;
+    let buffers = read_entries(&mut archive, &resolved.entries)?;
+    let refs: Vec<&[u8]> = buffers.iter().map(Vec::as_slice).collect();
+    let (first, rest) = refs.split_first().ok_or(ViewerError::NoRenderableModel)?;
+    list_hunks_from_bytes(first, rest)
 }
 
 /// List all models and textures from raw in-memory `.hnk` buffers.
@@ -215,14 +258,174 @@ impl SceneData {
         packfile_path: impl AsRef<Path>,
         options: &SceneLoadOptions,
     ) -> Result<Self, ViewerError> {
+        Self::from_sources_packfile(
+            packfile_path,
+            &SceneSource::Hunk(options.primary.clone()),
+            &options
+                .extra
+                .iter()
+                .cloned()
+                .map(SceneSource::Hunk)
+                .collect::<Vec<_>>(),
+            None,
+            options.model_name.as_deref(),
+        )
+    }
+
+    /// Load a single `RenderModelTemplate` from `Packfile.dat` using hunks or `.files` manifests.
+    pub fn from_sources_packfile(
+        packfile_path: impl AsRef<Path>,
+        primary: &SceneSource,
+        extra: &[SceneSource],
+        locale: Option<&str>,
+        model_name: Option<&str>,
+    ) -> Result<Self, ViewerError> {
         let mut archive = Packfile::open(packfile_path)?;
-        let primary_bytes = read_selector_bytes(&mut archive, &options.primary)?;
-        let mut extra_bytes = Vec::with_capacity(options.extra.len());
-        for sel in &options.extra {
-            extra_bytes.push(read_selector_bytes(&mut archive, sel)?);
+        let resolved = resolve_sources(&mut archive, primary, extra, locale)?;
+        let buffers = read_entries(&mut archive, &resolved.entries)?;
+        let refs: Vec<&[u8]> = buffers.iter().map(Vec::as_slice).collect();
+        let (first, rest) = refs.split_first().ok_or(ViewerError::NoRenderableModel)?;
+        Self::from_hunk_bytes(first, rest, model_name)
+    }
+
+    /// Load a full level or region scene from `Packfile.dat` using manifests, hunks, and `EntityPlacement`.
+    pub fn from_level_packfile(
+        packfile_path: impl AsRef<Path>,
+        options: &LevelLoadOptions,
+    ) -> Result<(Self, LevelLoadStats), ViewerError> {
+        let mut archive = Packfile::open(packfile_path)?;
+        let locale = options.locale.as_deref();
+        let resolved = resolve_sources(&mut archive, &options.primary, &options.extra, locale)?;
+        let mut entries = resolved.entries;
+        let mut aliases = resolved.aliases;
+        let scene_name = resolved.scene_name;
+        let mut buffers = read_entries(&mut archive, &entries)?;
+
+        if options.all_regions {
+            let mut seen_entries: HashSet<usize> = entries.iter().copied().collect();
+            let region_stems = collect_level_region_stems(&buffers)?;
+            for stem in region_stems {
+                if let Ok(chain) = ManifestChain::resolve(&mut archive, &stem, locale) {
+                    aliases.extend(chain.aliases().iter().cloned());
+                    for hunk in chain.hunkfiles() {
+                        if seen_entries.insert(hunk.entry_index) {
+                            entries.push(hunk.entry_index);
+                            buffers.push(archive.read_entry(hunk.entry_index, MAX_HUNK_BYTES)?);
+                        }
+                    }
+                } else if let Ok(idx) = HunkSelector::Hunk(stem).resolve_index(&archive)
+                    && seen_entries.insert(idx)
+                {
+                    entries.push(idx);
+                    buffers.push(archive.read_entry(idx, MAX_HUNK_BYTES)?);
+                }
+            }
         }
-        let extra_refs: Vec<&[u8]> = extra_bytes.iter().map(Vec::as_slice).collect();
-        Self::from_hunk_bytes(&primary_bytes, &extra_refs, options.model_name.as_deref())
+
+        let refs: Vec<&[u8]> = buffers.iter().map(Vec::as_slice).collect();
+        Self::from_level_hunk_bytes(&refs, &aliases, scene_name)
+    }
+
+    /// Assemble a level scene from raw in-memory `.hnk` buffers and optional `(original, alias)` pairs.
+    pub fn from_level_hunk_bytes(
+        hunk_buffers: &[&[u8]],
+        aliases: &[(String, String)],
+        scene_name: String,
+    ) -> Result<(Self, LevelLoadStats), ViewerError> {
+        let mut textures = Vec::new();
+        let mut texture_map: HashMap<String, usize> = HashMap::new();
+        let mut parsed_hunks = Vec::with_capacity(hunk_buffers.len());
+        let mut models: Vec<(String, Model<'_>)> = Vec::new();
+        let mut model_map: HashMap<String, usize> = HashMap::new();
+
+        for bytes in hunk_buffers {
+            collect_textures(bytes, &mut textures, &mut texture_map)?;
+            let hunk = HunkFile::parse(bytes)?;
+            for resource in hunk.resources() {
+                let resource = resource?;
+                if resource.class == b"RenderModelTemplate" {
+                    let name = String::from_utf8_lossy(resource.name).into_owned();
+                    let key = name.to_ascii_lowercase();
+                    let model = Model::parse(&resource)?;
+                    if let std::collections::hash_map::Entry::Vacant(slot) = model_map.entry(key) {
+                        let idx = models.len();
+                        slot.insert(idx);
+                        models.push((name, model));
+                    }
+                }
+            }
+            parsed_hunks.push(hunk);
+        }
+
+        apply_texture_aliases(&mut texture_map, aliases);
+        apply_model_aliases(&mut model_map, aliases);
+
+        let mut instances: Vec<ModelInstance<'_>> = Vec::new();
+        let mut seen_region_models: HashSet<String> = HashSet::new();
+        let mut used_model_indices: HashSet<usize> = HashSet::new();
+        let mut missing_model_set: HashSet<String> = HashSet::new();
+        let mut stats = LevelLoadStats {
+            hunks_loaded: hunk_buffers.len(),
+            ..LevelLoadStats::default()
+        };
+
+        for hunk in &parsed_hunks {
+            for resource in hunk.resources() {
+                let resource = resource?;
+                if resource.class != b"EntityPlacement" {
+                    continue;
+                }
+                let placement = EntityPlacement::parse(&resource)?;
+                let placement_name = String::from_utf8_lossy(resource.name);
+
+                for suffix in ["", "_skewing"] {
+                    let candidate = format!("{placement_name}{suffix}");
+                    let key = candidate.to_ascii_lowercase();
+                    if seen_region_models.insert(key.clone())
+                        && let Some(&model_idx) = model_map.get(&key)
+                        && !models[model_idx].1.draws().is_empty()
+                    {
+                        instances.push(ModelInstance::identity(&models[model_idx].1));
+                        used_model_indices.insert(model_idx);
+                        stats.static_region_models += 1;
+                    }
+                }
+
+                for entity in placement.entities() {
+                    let Some(stem) = entity.primary_model_stem() else {
+                        continue;
+                    };
+                    let key = stem.to_ascii_lowercase();
+                    if let Some(&model_idx) = model_map.get(&key) {
+                        let world_transform =
+                            entity.d3d9_world_transform().unwrap_or(IDENTITY_TRANSFORM);
+                        instances.push(ModelInstance {
+                            model: &models[model_idx].1,
+                            world_transform,
+                        });
+                        used_model_indices.insert(model_idx);
+                        stats.placed_instances += 1;
+                    } else if missing_model_set.insert(key) {
+                        stats.missing_models.push(stem.to_owned());
+                    }
+                }
+            }
+        }
+
+        if instances.is_empty() {
+            return Err(ViewerError::NoRenderableLevel);
+        }
+
+        stats.unique_models_used = used_model_indices.len();
+        let mut missing_textures = HashSet::new();
+        let scene = Self::from_model_instances(
+            scene_name,
+            &instances,
+            textures,
+            &texture_map,
+            &mut missing_textures,
+        )?;
+        Ok((scene, stats))
     }
 
     /// Load a `RenderModelTemplate` and all available textures from raw in-memory `.hnk` buffers.
@@ -446,12 +649,124 @@ impl InstanceTransform {
     }
 }
 
-fn read_selector_bytes<R: std::io::Read + std::io::Seek>(
+struct ResolvedSources {
+    entries: Vec<usize>,
+    aliases: Vec<(String, String)>,
+    scene_name: String,
+}
+
+fn resolve_sources<R: std::io::Read + std::io::Seek>(
     archive: &mut Packfile<R>,
-    selector: &HunkSelector,
-) -> Result<Vec<u8>, ViewerError> {
-    let index = selector.resolve_index(archive)?;
-    Ok(archive.read_entry(index, MAX_HUNK_BYTES)?)
+    primary: &SceneSource,
+    extra: &[SceneSource],
+    locale: Option<&str>,
+) -> Result<ResolvedSources, ViewerError> {
+    let mut entries = Vec::new();
+    let mut seen = HashSet::new();
+    let mut aliases = Vec::new();
+
+    for source in std::iter::once(primary).chain(extra.iter()) {
+        match source {
+            SceneSource::Hunk(selector) => {
+                let idx = selector.resolve_index(archive)?;
+                if seen.insert(idx) {
+                    entries.push(idx);
+                }
+            }
+            SceneSource::Manifest(stem) => {
+                let chain = ManifestChain::resolve(archive, stem, locale)?;
+                aliases.extend(chain.aliases().iter().cloned());
+                for hunk in chain.hunkfiles() {
+                    if seen.insert(hunk.entry_index) {
+                        entries.push(hunk.entry_index);
+                    }
+                }
+            }
+        }
+    }
+
+    let scene_name = match primary {
+        SceneSource::Hunk(HunkSelector::Hunk(stem)) => stem.clone(),
+        SceneSource::Hunk(HunkSelector::Entry(idx)) => format!("entry_{idx}"),
+        SceneSource::Manifest(stem) => stem.clone(),
+    };
+
+    Ok(ResolvedSources {
+        entries,
+        aliases,
+        scene_name,
+    })
+}
+
+fn read_entries<R: std::io::Read + std::io::Seek>(
+    archive: &mut Packfile<R>,
+    entries: &[usize],
+) -> Result<Vec<Vec<u8>>, ViewerError> {
+    let mut buffers = Vec::with_capacity(entries.len());
+    for &idx in entries {
+        buffers.push(archive.read_entry(idx, MAX_HUNK_BYTES)?);
+    }
+    Ok(buffers)
+}
+
+fn collect_level_region_stems(hunk_buffers: &[Vec<u8>]) -> Result<Vec<String>, ViewerError> {
+    let mut stems = Vec::new();
+    let mut seen = HashSet::new();
+    for bytes in hunk_buffers {
+        let hunk = HunkFile::parse(bytes)?;
+        for resource in hunk.resources() {
+            let resource = resource?;
+            if resource.class != b"EntityPlacement" {
+                continue;
+            }
+            let placement = EntityPlacement::parse(&resource)?;
+            for entity in placement.entities() {
+                let is_region = entity
+                    .name
+                    .is_some_and(|name| name.to_ascii_lowercase().contains("levelregion"));
+                if !is_region {
+                    continue;
+                }
+                for val in entity.string_values() {
+                    let key = val.to_ascii_lowercase();
+                    if !key.is_empty() && seen.insert(key) {
+                        stems.push(val.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    Ok(stems)
+}
+
+fn apply_texture_aliases(texture_map: &mut HashMap<String, usize>, aliases: &[(String, String)]) {
+    for (original, alias) in aliases {
+        let orig_idx = lookup_texture(texture_map, original);
+        let alias_idx = lookup_texture(texture_map, alias);
+        match (orig_idx, alias_idx) {
+            (Some(idx), None) => insert_texture_keys(texture_map, alias, idx),
+            (None, Some(idx)) => insert_texture_keys(texture_map, original, idx),
+            _ => {}
+        }
+    }
+}
+
+fn apply_model_aliases(model_map: &mut HashMap<String, usize>, aliases: &[(String, String)]) {
+    for (original, alias) in aliases {
+        let orig_key = original.to_ascii_lowercase();
+        let alias_key = alias.to_ascii_lowercase();
+        let orig_idx = model_map.get(&orig_key).copied();
+        let alias_idx = model_map.get(&alias_key).copied();
+        match (orig_idx, alias_idx) {
+            (Some(idx), None) => {
+                model_map.insert(alias_key, idx);
+            }
+            (None, Some(idx)) => {
+                model_map.insert(orig_key, idx);
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Decode all `RenderTextureSet` resources in `hunk_bytes` and register lookup keys in `texture_map`.

@@ -99,10 +99,28 @@ pub struct EntityRecord<'a> {
     pub properties: Vec<EntityProperty<'a>>,
 }
 
+/// Convert a row-major right-handed `EntityPlacement` matrix `M` into Direct3D 9
+/// left-handed `RenderModelTemplate` world space via X-axis conjugation `S * M * S`
+/// (`S = diag(-1, 1, 1, 1)`).
+pub fn placement_matrix_to_d3d9(m: [f32; 16]) -> [f32; 16] {
+    [
+        m[0], -m[1], -m[2], -m[3], //
+        -m[4], m[5], m[6], m[7], //
+        -m[8], m[9], m[10], m[11], //
+        -m[12], m[13], m[14], m[15], //
+    ]
+}
+
 impl<'a> EntityRecord<'a> {
-    /// Return the entity's row-major 4x4 world transform matrix, if present.
+    /// Return the entity's raw row-major 4x4 world transform matrix, if present.
     pub fn world_transform(&self) -> Option<[f32; 16]> {
         find_transform(&self.properties)
+    }
+
+    /// Return the entity's world transform converted into D3D9 left-handed model space
+    /// via [`placement_matrix_to_d3d9`].
+    pub fn d3d9_world_transform(&self) -> Option<[f32; 16]> {
+        self.world_transform().map(placement_matrix_to_d3d9)
     }
 
     /// Return all referenced `.scene` model stems in property traversal order.

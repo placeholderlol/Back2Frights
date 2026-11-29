@@ -682,3 +682,159 @@ fn from_model_instances_transforms_mirrors_and_merges_batches() {
         right_colors.len()
     );
 }
+
+fn build_synthetic_placement_payload(translations: &[[f32; 3]], model_ref: &str) -> Vec<u8> {
+    let entity_count = translations.len();
+    let header_size = 60usize;
+    let entities_offset = header_size;
+    let name_offsets_offset = entities_offset + entity_count * 12;
+    let names_offset = name_offsets_offset + entity_count * 4;
+
+    let mut names_buf = Vec::new();
+    let mut name_offsets = Vec::with_capacity(entity_count);
+    for i in 0..entity_count {
+        name_offsets.push(names_buf.len() as u32);
+        push_cstr(&mut names_buf, &format!("|_ENTITIES|Cube_{i}"));
+    }
+
+    let mut prop_strings = Vec::new();
+    let model_key_off = push_cstr(&mut prop_strings, "Model");
+    let model_val_off = push_cstr(&mut prop_strings, model_ref);
+
+    // 2 properties per entity (transform + model StringPair)
+    let prop_lists_offset = names_offset + names_buf.len();
+    let prop_list_stride = 8 + 2 * 20;
+    let matrices_raw = prop_lists_offset + entity_count * prop_list_stride;
+    let matrices_offset = (matrices_raw + 15) & !15;
+    let prop_strings_offset = matrices_offset + entity_count * 64;
+    let total_len = prop_strings_offset + prop_strings.len();
+
+    let mut payload = vec![0u8; total_len];
+    write_u32(&mut payload, 0x00, entity_count as u32);
+    write_u32(&mut payload, 0x04, entities_offset as u32);
+    write_u32(&mut payload, 0x10, name_offsets_offset as u32);
+    write_u32(&mut payload, 0x14, names_offset as u32);
+    write_u32(&mut payload, 0x18, names_buf.len() as u32);
+    write_u32(&mut payload, 0x1c, matrices_offset as u32);
+    write_u32(&mut payload, 0x34, prop_strings_offset as u32);
+    write_u32(&mut payload, 0x38, prop_strings.len() as u32);
+
+    payload[names_offset..names_offset + names_buf.len()].copy_from_slice(&names_buf);
+    payload[prop_strings_offset..prop_strings_offset + prop_strings.len()]
+        .copy_from_slice(&prop_strings);
+
+    for (i, &[tx, ty, tz]) in translations.iter().enumerate() {
+        write_u32(&mut payload, name_offsets_offset + i * 4, name_offsets[i]);
+
+        let prop_list_off = prop_lists_offset + i * prop_list_stride;
+        let ent_off = entities_offset + i * 12;
+        write_u32(&mut payload, ent_off, 1);
+        write_u32(&mut payload, ent_off + 4, i as u32);
+        write_u32(&mut payload, ent_off + 8, prop_list_off as u32);
+
+        let items_off = prop_list_off + 8;
+        write_u32(&mut payload, prop_list_off, 2);
+        write_u32(&mut payload, prop_list_off + 4, items_off as u32);
+
+        // Property 0: transform matrix index `i`
+        write_i32(&mut payload, items_off, -2);
+        write_u32(&mut payload, items_off + 4, 3);
+        write_u32(&mut payload, items_off + 8, i as u32);
+
+        // Property 1: StringPair ("Model", "models|SyntheticCube.scene")
+        let p1 = items_off + 20;
+        write_i32(&mut payload, p1, 10);
+        write_u32(&mut payload, p1 + 4, 17);
+        let packed = (model_val_off << 16) | model_key_off;
+        write_u32(&mut payload, p1 + 8, packed);
+
+        let mat_off = matrices_offset + i * 64;
+        let matrix = [
+            1.0, 0.0, 0.0, 0.0, //
+            0.0, 1.0, 0.0, 0.0, //
+            0.0, 0.0, 1.0, 0.0, //
+            tx, ty, tz, 1.0, //
+        ];
+        for (idx, &val) in matrix.iter().enumerate() {
+            write_f32(&mut payload, mat_off + idx * 4, val);
+        }
+    }
+
+    payload
+}
+
+#[test]
+fn from_level_hunk_bytes_places_models_and_renders_offscreen() {
+    let mut hunk = build_synthetic_cube_hunk();
+    // Placement X=-4.0 conjugates to D3D9 X=+4.0; Placement X=+5.0 conjugates to D3D9 X=-5.0.
+    let ep_payload = build_synthetic_placement_payload(
+        &[[-4.0, 0.0, 0.0], [5.0, 0.0, 0.0]],
+        "models|AliasedCube.scene",
+    );
+    append_resource(
+        &mut hunk,
+        "EntityPlacement",
+        "test_region",
+        &[(0x102009, &ep_payload)],
+    );
+
+    let aliases = vec![("SyntheticCube".to_owned(), "AliasedCube".to_owned())];
+    let (scene, stats) =
+        SceneData::from_level_hunk_bytes(&[&hunk], &aliases, "TestLevel".to_owned())
+            .expect("assemble level scene");
+
+    assert_eq!(stats.hunks_loaded, 1);
+    assert_eq!(stats.static_region_models, 0);
+    assert_eq!(stats.placed_instances, 2);
+    assert_eq!(stats.unique_models_used, 1);
+    assert!(stats.missing_models.is_empty());
+    assert_eq!(scene.batches.len(), 1);
+    assert_eq!(scene.batches[0].vertices.len(), 72);
+    assert!(
+        scene.bounds_min[0] < -5.5,
+        "expected +5.0 RH placement to conjugate to -5.0 D3D9, got {:?}",
+        scene.bounds_min
+    );
+    assert!(
+        scene.bounds_max[0] < 5.5,
+        "expected -4.0 RH placement to conjugate to +4.0 D3D9, got {:?}",
+        scene.bounds_max
+    );
+
+    let width = 256;
+    let height = 128;
+    let rgba = render_offscreen_with_options(
+        &scene,
+        width,
+        height,
+        &CameraOptions {
+            mode: CameraMode::FreeFly,
+            yaw_deg: 0.0,
+            pitch_deg: 0.0,
+            eye: Some([0.0, 0.0, -14.0]),
+            move_speed: None,
+        },
+    )
+    .expect("offscreen render level scene");
+
+    let bg = pixel_at(&rgba, width, 0, 0);
+    assert_eq!(pixel_at(&rgba, width, width / 2, height / 2), bg);
+
+    let left_non_bg = (40..88)
+        .flat_map(|y| (36..84).map(move |x| (x, y)))
+        .filter(|&(x, y)| pixel_at(&rgba, width, x, y) != bg)
+        .count();
+    let right_non_bg = (40..88)
+        .flat_map(|y| (172..220).map(move |x| (x, y)))
+        .filter(|&(x, y)| pixel_at(&rgba, width, x, y) != bg)
+        .count();
+
+    assert!(
+        left_non_bg > 50,
+        "expected left placed instance pixels, got {left_non_bg}"
+    );
+    assert!(
+        right_non_bg > 50,
+        "expected right placed instance pixels, got {right_non_bg}"
+    );
+}

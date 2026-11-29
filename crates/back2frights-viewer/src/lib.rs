@@ -7,7 +7,9 @@ pub mod scene;
 
 use std::io;
 
-use back2frights_packfile::assets::{GraphicsError, HunkError};
+use back2frights_packfile::assets::{
+    GraphicsError, HunkError, ManifestResolveError, PlacementError,
+};
 use thiserror::Error;
 
 pub use renderer::{
@@ -17,9 +19,10 @@ pub use renderer::{
     write_png,
 };
 pub use scene::{
-    GpuVertex, HunkListing, HunkSelector, IDENTITY_TRANSFORM, ModelInstance, ModelSummary,
-    SceneBatch, SceneData, SceneLoadOptions, SceneTexture, TextureSummary, collect_textures,
-    list_hunks_from_bytes, list_hunks_from_packfile,
+    GpuVertex, HunkListing, HunkSelector, IDENTITY_TRANSFORM, LevelLoadOptions, LevelLoadStats,
+    ModelInstance, ModelSummary, SceneBatch, SceneData, SceneLoadOptions, SceneSource,
+    SceneTexture, TextureSummary, collect_textures, list_hunks_from_bytes,
+    list_hunks_from_packfile, list_sources_from_packfile,
 };
 
 /// Errors returned while loading packfile scenes or rendering them with `wgpu`.
@@ -28,8 +31,14 @@ pub enum ViewerError {
     #[error("packfile error: {0}")]
     Packfile(#[from] back2frights_packfile::Error),
 
+    #[error("manifest resolution error: {0}")]
+    ManifestResolve(#[from] ManifestResolveError),
+
     #[error("hunk error: {0}")]
     Hunk(#[from] HunkError),
+
+    #[error("entity placement error: {0}")]
+    Placement(#[from] PlacementError),
 
     #[error("graphics asset error: {0}")]
     Graphics(#[from] GraphicsError),
@@ -42,6 +51,9 @@ pub enum ViewerError {
 
     #[error("no RenderModelTemplate with draw batches found in loaded hunk")]
     NoRenderableModel,
+
+    #[error("no static region terrain or placed models found in level scene")]
+    NoRenderableLevel,
 
     #[error("model '{0}' not found in loaded hunk")]
     ModelNotFound(String),

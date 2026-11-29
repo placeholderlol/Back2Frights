@@ -22,7 +22,7 @@ pub use model::{
 };
 pub use placement::{
     EntityLink, EntityPlacement, EntityProperty, EntityRecord, EntityRef, PlacementError,
-    PropertyValue,
+    PropertyValue, placement_matrix_to_d3d9,
 };
 
 fn u16_le(bytes: &[u8]) -> u16 {
