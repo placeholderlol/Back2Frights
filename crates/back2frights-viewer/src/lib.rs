@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod inspect;
 pub mod renderer;
 pub mod scene;
 
