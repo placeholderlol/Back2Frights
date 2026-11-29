@@ -1,0 +1,23 @@
+[package]
+name = "refrighted-packfile"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "Read PC ReFrighted packfile archives"
+
+[[bin]]
+name = "packfile"
+path = "src/main.rs"
+required-features = ["cli"]
+
+[features]
+default = ["cli"]
+cli = ["dep:clap", "dep:serde", "dep:serde_json", "dep:tempfile"]
+
+[dependencies]
+clap = { version = "4", features = ["derive"], optional = true }
+flate2 = "1"
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
+tempfile = { version = "3", optional = true }
+thiserror = "2"
