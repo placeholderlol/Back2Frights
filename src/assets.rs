@@ -3,6 +3,7 @@
 mod files;
 mod graphics;
 mod hunk;
+mod texture_decode;
 
 pub use files::{Directive, Manifest, ManifestError};
 pub use graphics::{

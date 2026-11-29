@@ -1,6 +1,6 @@
 use thiserror::Error;
 
-use super::{Chunk, Resource, u16_le, u32_le};
+use super::{Chunk, Resource, texture_decode, u16_le, u32_le};
 
 #[derive(Debug, Eq, Error, PartialEq)]
 pub enum GraphicsError {
@@ -59,6 +59,13 @@ pub struct MipLevel<'a> {
     pub data: &'a [u8],
 }
 
+impl MipLevel<'_> {
+    /// Decode this mip level's stored texels or blocks into tightly packed RGBA8.
+    pub fn decode_rgba8(&self, format: TextureFormat) -> Vec<u8> {
+        texture_decode::decode_rgba8(format, self.width, self.height, self.data)
+    }
+}
+
 /// A single-texture 2D resource with its original mip payloads.
 #[derive(Clone, Copy, Debug)]
 pub struct Texture2d<'a> {
@@ -66,6 +73,7 @@ pub struct Texture2d<'a> {
     height: u16,
     format: TextureFormat,
     mip_count: u16,
+    name: &'a [u8],
     data: &'a [u8],
 }
 
@@ -108,17 +116,42 @@ impl<'a> Texture2d<'a> {
         if !remaining.is_empty() {
             return Err(GraphicsError::TextureData);
         }
+        let name = d[0x40..0x60].split(|&b| b == 0).next().unwrap_or(&[]);
         Ok(Self {
             width,
             height,
             format,
             mip_count,
+            name,
             data: pixels.payload,
         })
     }
 
+    pub fn width(&self) -> u16 {
+        self.width
+    }
+
+    pub fn height(&self) -> u16 {
+        self.height
+    }
+
+    pub fn mip_count(&self) -> u16 {
+        self.mip_count
+    }
+
+    pub fn name(&self) -> &'a [u8] {
+        self.name
+    }
+
     pub fn format(&self) -> TextureFormat {
         self.format
+    }
+
+    /// Decode a single mip level (0 = largest) into tightly packed RGBA8.
+    pub fn decode_mip_rgba8(&self, level: usize) -> Option<Vec<u8>> {
+        self.mips()
+            .nth(level)
+            .map(|mip| mip.decode_rgba8(self.format))
     }
 
     pub fn mips(&self) -> impl ExactSizeIterator<Item = MipLevel<'a>> + use<'a> {
@@ -128,6 +161,7 @@ impl<'a> Texture2d<'a> {
             format,
             mip_count,
             mut data,
+            ..
         } = *self;
         (0..mip_count).map(move |level| {
             let (width, height) = mip_dimensions(width, height, level);
