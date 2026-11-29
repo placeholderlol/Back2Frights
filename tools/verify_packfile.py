@@ -69,6 +69,10 @@ def audit(path):
         "directory_end": end_of_table, "unique_hashes": len(hashes),
         "hash_multiplicities": dict(sorted(Counter(hashes.values()).items())),
         "repeated_hash_groups_with_different_data": sum(len(v) > 1 for v in repeated_payloads.values()),
+        "repeated_hash_decoded_sha256": {
+            f"{key:08x}": sorted(digest.hex() for digest in digests)
+            for key, digests in sorted(repeated_payloads.items())
+        },
         "hashes_nondecreasing": all(a[0] <= b[0] for a, b in zip(entries, entries[1:])),
         "padding_bytes": padding, "stored_bytes_including_wrappers": stored_total,
         "decoded_bytes": unpacked_total, "physical_order_decoded_sha256": payload_digest.hexdigest(),
