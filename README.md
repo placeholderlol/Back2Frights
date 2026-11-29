@@ -1,0 +1,18 @@
+# ReFrighted
+
+ReFrighted is an independent open-source compatibility engine project for the PC release of *Scooby-Doo! First Frights*. Players will supply their own copy of the original game. The project will distribute its independently authored work and keep original game files, artwork, and code outside the repository and releases.
+
+The project is at the documentation and research stage. The initial PC archive inventory and research notes are in [docs/research](docs/research/). Track current work and open questions in [PROGRESS.md](PROGRESS.md).
+
+## Goals
+
+- Run the PC game natively on GNU/Linux and Windows with an engine written in Rust.
+- Use wgpu with a Vulkan rendering path and improve frame times and frame pacing.
+- Provide a classic graphics mode that preserves the original presentation and an enhanced mode with physically based rendering and optional hardware ray tracing.
+- Support mods and Rhai scripting, with an integrated 3D editor for creating levels and campaigns.
+
+Use the [architecture notes](ARCHITECTURE.md) for technical direction, the [roadmap](ROADMAP.md) for milestone order, and [AGENTS.md](AGENTS.md) for the shared Codex and Google Antigravity workflow.
+
+## License
+
+ReFrighted's independently authored work is licensed under the GNU General Public License, version 3 or any later version (`GPL-3.0-or-later`). See [LICENSE](LICENSE) for the full version 3 text.

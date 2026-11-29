@@ -1,0 +1,5 @@
+# Format notes
+
+Keep one note per file format once there is enough evidence to describe it. Include the observed release and files, their relationship to the [installation inventory](../research/), and the layout facts a reader can verify. Where known, record byte order, offsets, field sizes, encodings, and version differences.
+
+Label inferred fields and open questions. Include the observations that support an inference and what would confirm it. Link the research or reproduction steps and any independently authored test fixtures. Keep extracts of original game data outside the repository.
