@@ -25,7 +25,7 @@ Read and follow [AGENTS.md](AGENTS.md) for all shared repository rules, includin
 
 - Prefer targeted audit scripts and summary-first inspection over dumping large binary or log outputs into context.
 - Validate parsers and decoders against original local PC game data kept outside the checkout while committing only independently authored synthetic fixtures.
-- For rendering and graphical milestones, capture offscreen renders outside the repository (such as under `/tmp/`) and inspect them directly with `read_file` to verify visual fidelity; never commit screenshots of proprietary assets.
+- For rendering and graphical milestones, capture temporary verification renders outside the repository (such as under `/tmp/`) and inspect them directly with `read_file` to verify visual fidelity. Keep raw proprietary game files and extracted proprietary assets out of git; commit rendered screenshots only when explicitly requested for `README.md` progress documentation.
 - Run the relevant Cargo, lint, and link checks before finalizing, and commit verified increments regularly so quota limits or interruptions never lose completed work.
 
 ## Cross-Agent Coordination
