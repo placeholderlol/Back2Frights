@@ -73,6 +73,22 @@ impl Default for CameraOptions {
     }
 }
 
+/// Initial orbit target and zoom relative to the scene-framing distance.
+#[derive(Clone, Copy, Debug)]
+pub struct OrbitOptions {
+    pub target: Option<[f32; 3]>,
+    pub zoom: f32,
+}
+
+impl Default for OrbitOptions {
+    fn default() -> Self {
+        Self {
+            target: None,
+            zoom: 1.0,
+        }
+    }
+}
+
 /// Compute a unit forward vector in D3D9 left-handed coordinates (`+Y` up, `+Z` forward at 0,0).
 pub fn forward_from_angles(yaw_deg: f32, pitch_deg: f32) -> Vec3 {
     let yaw = yaw_deg.to_radians();
@@ -120,6 +136,7 @@ pub struct Camera {
     initial_center: Vec3,
     initial_yaw_deg: f32,
     initial_pitch_deg: f32,
+    initial_zoom: f32,
     initial_fly_eye: Vec3,
     initial_fly_yaw_deg: f32,
     initial_fly_pitch_deg: f32,
@@ -142,10 +159,20 @@ impl Camera {
 
     /// Create a camera configured by [`CameraOptions`].
     pub fn from_options(scene: &SceneData, options: &CameraOptions) -> Self {
-        let center = Vec3::from_array(scene.center);
+        Self::from_options_with_orbit(scene, options, &OrbitOptions::default())
+    }
+
+    /// Create a camera with an optional orbit target and a custom initial zoom.
+    pub fn from_options_with_orbit(
+        scene: &SceneData,
+        options: &CameraOptions,
+        orbit: &OrbitOptions,
+    ) -> Self {
+        let center = Vec3::from_array(orbit.target.unwrap_or(scene.center));
         let radius = scene.radius.max(1e-3);
         let clamped_pitch = options.pitch_deg.clamp(-89.0, 89.0);
-        let default_orbit_eye = orbit_eye_for(center, radius, options.yaw_deg, clamped_pitch, 1.0);
+        let zoom = orbit.zoom.clamp(0.15, 8.0);
+        let default_orbit_eye = orbit_eye_for(center, radius, options.yaw_deg, clamped_pitch, zoom);
         let (fly_eye, fly_yaw_deg, fly_pitch_deg) = if let Some(eye) = options.eye {
             (Vec3::from_array(eye), options.yaw_deg, clamped_pitch)
         } else {
@@ -163,7 +190,7 @@ impl Camera {
             radius,
             yaw_deg: options.yaw_deg,
             pitch_deg: clamped_pitch,
-            zoom: 1.0,
+            zoom,
             fly_eye,
             fly_yaw_deg,
             fly_pitch_deg,
@@ -172,6 +199,7 @@ impl Camera {
             initial_center: center,
             initial_yaw_deg: options.yaw_deg,
             initial_pitch_deg: clamped_pitch,
+            initial_zoom: zoom,
             initial_fly_eye: fly_eye,
             initial_fly_yaw_deg: fly_yaw_deg,
             initial_fly_pitch_deg: fly_pitch_deg,
@@ -230,7 +258,7 @@ impl Camera {
         self.center = self.initial_center;
         self.yaw_deg = self.initial_yaw_deg;
         self.pitch_deg = self.initial_pitch_deg;
-        self.zoom = 1.0;
+        self.zoom = self.initial_zoom;
         self.fly_eye = self.initial_fly_eye;
         self.fly_yaw_deg = self.initial_fly_yaw_deg;
         self.fly_pitch_deg = self.initial_fly_pitch_deg;
@@ -396,6 +424,28 @@ impl Camera {
         FrameUniforms {
             view_proj: view_proj.to_cols_array_2d(),
             camera_pos: [eye.x, eye.y, eye.z, 1.0],
+        }
+    }
+
+    /// Command-line arguments that recreate this camera's current view in the same scene.
+    pub fn reproduction_args(&self) -> String {
+        let yaw = self.yaw_deg();
+        let pitch = self.pitch_deg();
+        match self.mode {
+            CameraMode::Orbit => {
+                let [x, y, z] = self.center.to_array();
+                format!(
+                    "--camera orbit --orbit-target={x},{y},{z} --orbit-zoom={} --yaw={yaw} --pitch={pitch}",
+                    self.zoom
+                )
+            }
+            CameraMode::FreeFly => {
+                let [x, y, z] = self.fly_eye.to_array();
+                format!(
+                    "--camera fly --eye={x},{y},{z} --yaw={yaw} --pitch={pitch} --move-speed={}",
+                    self.fly_speed
+                )
+            }
         }
     }
 }
@@ -914,13 +964,45 @@ pub fn run_window_with_options(
     options: &CameraOptions,
     max_frames: Option<u32>,
 ) -> Result<(), ViewerError> {
+    run_window_with_render_options(
+        scene,
+        width,
+        height,
+        &WindowOptions {
+            camera: options.clone(),
+            max_frames,
+            ..Default::default()
+        },
+    )
+}
+
+/// Settings for an interactive viewer session.
+#[derive(Clone, Debug, Default)]
+pub struct WindowOptions {
+    pub camera: CameraOptions,
+    pub orbit: OrbitOptions,
+    pub max_frames: Option<u32>,
+    /// Continuously draw and report frame timings, scene counts, and camera pose.
+    pub diagnostics: bool,
+}
+
+/// Open an interactive native window with custom camera and diagnostic settings.
+pub fn run_window_with_render_options(
+    scene: SceneData,
+    width: u32,
+    height: u32,
+    options: &WindowOptions,
+) -> Result<(), ViewerError> {
     if width == 0 || height == 0 {
         return Err(ViewerError::InvalidDimensions { width, height });
     }
 
     let event_loop = EventLoop::new()?;
-    let mut app = ViewerApp::new(scene, width, height, options, max_frames);
+    let mut app = ViewerApp::new(scene, width, height, options);
     event_loop.run_app(&mut app)?;
+    if let (Some(diagnostics), Some(state)) = (&mut app.diagnostics, &app.state) {
+        diagnostics.report(state, &app.scene.model_name, &app.camera);
+    }
     if let Some(err) = app.fatal_error {
         return Err(err);
     }
@@ -935,6 +1017,119 @@ struct WindowState {
     renderer: GpuRenderer,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+/// Counts of geometry and textures submitted by the viewer.
+pub struct SceneCounts {
+    pub draws: usize,
+    pub triangles: usize,
+    pub vertices: usize,
+    pub textures: usize,
+}
+
+impl SceneCounts {
+    /// Count submitted scene geometry, before GPU clipping and culling.
+    pub fn from_scene(scene: &SceneData) -> Self {
+        Self {
+            draws: scene.batches.len(),
+            triangles: scene
+                .batches
+                .iter()
+                .map(|batch| batch.indices.len() / 3)
+                .sum(),
+            vertices: scene.batches.iter().map(|batch| batch.vertices.len()).sum(),
+            textures: scene.textures.len(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct FrameTiming {
+    presented_frames: u32,
+    intervals: u32,
+    elapsed: std::time::Duration,
+    render_elapsed: std::time::Duration,
+    last_present: Option<Instant>,
+}
+
+impl FrameTiming {
+    fn record(&mut self, started: Instant, presented: Instant) {
+        self.presented_frames += 1;
+        self.render_elapsed += presented.duration_since(started);
+        if let Some(last_present) = self.last_present.replace(presented) {
+            self.intervals += 1;
+            self.elapsed += presented.duration_since(last_present);
+        }
+    }
+
+    fn take_report(&mut self) -> Option<FrameReport> {
+        if self.presented_frames == 0 {
+            return None;
+        }
+        let interval_ms = (self.intervals > 0 && !self.elapsed.is_zero())
+            .then(|| self.elapsed.as_secs_f64() * 1_000.0 / f64::from(self.intervals));
+        let report = FrameReport {
+            frames: self.presented_frames,
+            interval_ms,
+            render_ms: self.render_elapsed.as_secs_f64() * 1_000.0
+                / f64::from(self.presented_frames),
+        };
+        *self = Self {
+            last_present: self.last_present,
+            ..Default::default()
+        };
+        Some(report)
+    }
+}
+
+struct FrameReport {
+    frames: u32,
+    interval_ms: Option<f64>,
+    render_ms: f64,
+}
+
+struct WindowDiagnostics {
+    scene: SceneCounts,
+    timing: FrameTiming,
+}
+
+impl WindowDiagnostics {
+    fn new(scene: &SceneData) -> Self {
+        Self {
+            scene: SceneCounts::from_scene(scene),
+            timing: FrameTiming::default(),
+        }
+    }
+
+    fn report(&mut self, state: &WindowState, name: &str, camera: &Camera) {
+        let Some(report) = self.timing.take_report() else {
+            return;
+        };
+        let fps = report
+            .interval_ms
+            .map_or_else(|| "n/a".into(), |ms| format!("{:.1}", 1_000.0 / ms));
+        let frame_ms = report
+            .interval_ms
+            .map_or_else(|| "n/a".into(), |ms| format!("{ms:.2}"));
+        let SceneCounts {
+            draws,
+            triangles,
+            vertices,
+            textures,
+        } = self.scene;
+        let [x, y, z] = camera.eye().to_array();
+        let mode = camera.mode();
+        let (yaw, pitch) = (camera.yaw_deg(), camera.pitch_deg());
+        let (width, height) = (state.config.width, state.config.height);
+        eprintln!(
+            "Viewer frames={} fps={fps} frame_ms={frame_ms} cpu_render_ms={:.2} viewport={width}x{height} draws={draws} triangles={triangles} vertices={vertices} textures={textures} camera={mode:?} eye=({x:.3},{y:.3},{z:.3}) yaw={yaw:.2} pitch={pitch:.2}",
+            report.frames, report.render_ms
+        );
+        state.window.set_title(&format!(
+            "Back2Frights Viewer — {name} | {fps} FPS | {draws} draws | {triangles} tris | {mode:?}"
+        ));
+    }
+}
+
 struct ViewerApp {
     scene: SceneData,
     width: u32,
@@ -947,31 +1142,28 @@ struct ViewerApp {
     held_keys: HashSet<KeyCode>,
     last_cursor: Option<(f64, f64)>,
     last_tick: Instant,
+    diagnostics: Option<WindowDiagnostics>,
     state: Option<WindowState>,
     fatal_error: Option<ViewerError>,
 }
 
 impl ViewerApp {
-    fn new(
-        scene: SceneData,
-        width: u32,
-        height: u32,
-        options: &CameraOptions,
-        max_frames: Option<u32>,
-    ) -> Self {
-        let camera = Camera::from_options(&scene, options);
+    fn new(scene: SceneData, width: u32, height: u32, options: &WindowOptions) -> Self {
+        let camera = Camera::from_options_with_orbit(&scene, &options.camera, &options.orbit);
+        let diagnostics = options.diagnostics.then(|| WindowDiagnostics::new(&scene));
         Self {
             scene,
             width,
             height,
             camera,
-            max_frames,
+            max_frames: options.max_frames,
             rendered_frames: 0,
             left_mouse_down: false,
             right_mouse_down: false,
             held_keys: HashSet::new(),
             last_cursor: None,
             last_tick: Instant::now(),
+            diagnostics,
             state: None,
             fatal_error: None,
         }
@@ -1114,6 +1306,12 @@ impl ViewerApp {
         state.renderer.queue.submit(Some(encoder.finish()));
         output.present();
 
+        if let Some(diagnostics) = &mut self.diagnostics {
+            diagnostics.timing.record(now, Instant::now());
+            if diagnostics.timing.elapsed >= std::time::Duration::from_secs(1) {
+                diagnostics.report(state, &self.scene.model_name, &self.camera);
+            }
+        }
         self.rendered_frames = self.rendered_frames.saturating_add(1);
         if let Some(limit) = self.max_frames
             && self.rendered_frames >= limit
@@ -1125,9 +1323,21 @@ impl ViewerApp {
             CameraMode::Orbit => self.camera.turntable,
             CameraMode::FreeFly => has_free_fly_movement_key(&self.held_keys),
         };
-        if keep_animating || self.max_frames.is_some() {
+        if keep_animating || self.max_frames.is_some() || self.diagnostics.is_some() {
             state.window.request_redraw();
         }
+    }
+
+    fn print_camera(&self) {
+        let Some(state) = &self.state else {
+            return;
+        };
+        eprintln!(
+            "Camera arguments {} --width={} --height={}",
+            self.camera.reproduction_args(),
+            state.config.width,
+            state.config.height
+        );
     }
 }
 
@@ -1196,6 +1406,7 @@ impl ApplicationHandler for ViewerApp {
                         self.held_keys.insert(code);
                         match code {
                             KeyCode::Escape => event_loop.exit(),
+                            KeyCode::KeyP if !event.repeat => self.print_camera(),
                             KeyCode::KeyR if !event.repeat => {
                                 self.camera.reset();
                                 self.request_redraw();
@@ -1378,6 +1589,61 @@ mod tests {
             radius: 10.0,
             missing_textures: vec![],
         }
+    }
+
+    #[test]
+    fn custom_orbit_camera_preserves_pose_and_projection_at_reset() {
+        let scene = dummy_scene();
+        let mut camera = Camera::from_options_with_orbit(
+            &scene,
+            &CameraOptions::default(),
+            &OrbitOptions {
+                target: Some([-2.5, 3.0, 1.0]),
+                zoom: 0.75,
+            },
+        );
+        let view = camera.view_matrix();
+        let projection = camera.proj_matrix(1280, 720);
+        let flags = "--camera orbit --orbit-target=-2.5,3,1 --orbit-zoom=0.75 --yaw=35 --pitch=15";
+        assert_eq!(camera.reproduction_args(), flags);
+
+        camera.apply_mouse_wheel(3.0);
+        camera.apply_mouse_drag(5.0, 2.0);
+        assert_ne!(camera.view_matrix(), view);
+        assert_ne!(camera.proj_matrix(1280, 720), projection);
+        camera.reset();
+        assert_eq!(camera.view_matrix(), view);
+        assert_eq!(camera.proj_matrix(1280, 720), projection);
+        assert_eq!(camera.reproduction_args(), flags);
+    }
+
+    #[test]
+    fn timing_reports_render_cost_and_actual_present_intervals() {
+        use std::time::Duration;
+
+        let start = Instant::now();
+        let mut timing = FrameTiming::default();
+        assert!(timing.take_report().is_none());
+
+        timing.record(start, start + Duration::from_millis(2));
+        let report = timing.take_report().unwrap();
+        assert_eq!(report.frames, 1);
+        assert_eq!(report.interval_ms, None);
+        assert!((report.render_ms - 2.0).abs() < 1e-9);
+
+        timing.record(
+            start + Duration::from_millis(15),
+            start + Duration::from_millis(18),
+        );
+        timing.record(
+            start + Duration::from_millis(30),
+            start + Duration::from_millis(34),
+        );
+        let report = timing.take_report().unwrap();
+        assert_eq!(report.frames, 2);
+        assert!((report.interval_ms.unwrap() - 16.0).abs() < 1e-9);
+        assert!((report.render_ms - 3.5).abs() < 1e-9);
+        assert!(timing.take_report().is_none());
     }
 
     #[test]
