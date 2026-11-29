@@ -1,4 +1,11 @@
-use std::{collections::HashSet, fs::File, io::BufWriter, path::Path, sync::Arc, time::Instant};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    fs::File,
+    io::BufWriter,
+    path::Path,
+    sync::Arc,
+    time::Instant,
+};
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
@@ -14,7 +21,11 @@ use winit::{
 
 use crate::{
     ViewerError,
-    scene::{GpuVertex, SceneData, SceneTexture},
+    material::{
+        AddressMode, CullMode, DepthTest, DiagnosticMode, FilterMode, MaterialMode,
+        MaterialSettings, MaterialState, SamplerSettings,
+    },
+    scene::{GpuVertex, SceneBatch, SceneData, SceneTexture},
 };
 
 pub const DEFAULT_WIDTH: u32 = 1024;
@@ -35,12 +46,48 @@ const CLEAR_COLOR: wgpu::Color = wgpu::Color {
 struct FrameUniforms {
     view_proj: [[f32; 4]; 4],
     camera_pos: [f32; 4],
+    diagnostic: u32,
+    _padding: [u32; 3],
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct MaterialUniforms {
     diffuse_color: [f32; 4],
+    mode: u32,
+    cutout_threshold: f32,
+    discard_zero_alpha: u32,
+    lighting: u32,
+}
+
+impl MaterialUniforms {
+    fn new(diffuse_color: [f32; 4], state: MaterialState) -> Self {
+        // These IDs match the constants in shader.wgsl.
+        let (mode, cutout_threshold) = match state.mode {
+            MaterialMode::Legacy => (0, 0.25),
+            MaterialMode::Opaque => (1, 0.0),
+            MaterialMode::Cutout { threshold } => {
+                let threshold = if threshold.is_finite() {
+                    threshold.clamp(0.0, 1.0).max(0.0)
+                } else {
+                    0.25
+                };
+                (2, threshold)
+            }
+            MaterialMode::AlphaBlend
+            | MaterialMode::Additive
+            | MaterialMode::Premultiplied
+            | MaterialMode::Multiply
+            | MaterialMode::ReverseSubtract => (3, 0.0),
+        };
+        Self {
+            diffuse_color,
+            mode,
+            cutout_threshold,
+            discard_zero_alpha: u32::from(state.discard_zero_alpha),
+            lighting: state.lighting as u32,
+        }
+    }
 }
 
 /// Camera interaction mode.
@@ -424,6 +471,8 @@ impl Camera {
         FrameUniforms {
             view_proj: view_proj.to_cols_array_2d(),
             camera_pos: [eye.x, eye.y, eye.z, 1.0],
+            diagnostic: DiagnosticMode::Lit as u32,
+            _padding: [0; 3],
         }
     }
 
@@ -480,16 +529,96 @@ struct GpuBatch {
     vertex_buffer: wgpu::Buffer,
     index_buffer: wgpu::Buffer,
     index_count: u32,
-    material_bind_group: wgpu::BindGroup,
+    pipeline: PipelineKey,
+    material_binding: usize,
+    center: Vec3,
+}
+
+fn material_blend(mode: MaterialMode) -> Option<wgpu::BlendState> {
+    use wgpu::{BlendComponent, BlendFactor, BlendOperation, BlendState};
+
+    let preserve_alpha = BlendComponent {
+        src_factor: BlendFactor::Zero,
+        dst_factor: BlendFactor::One,
+        operation: BlendOperation::Add,
+    };
+    let color = match mode {
+        MaterialMode::Legacy | MaterialMode::Opaque | MaterialMode::Cutout { .. } => return None,
+        MaterialMode::AlphaBlend => return Some(BlendState::ALPHA_BLENDING),
+        MaterialMode::Premultiplied => return Some(BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+        MaterialMode::Additive => BlendComponent {
+            src_factor: BlendFactor::SrcAlpha,
+            dst_factor: BlendFactor::One,
+            operation: BlendOperation::Add,
+        },
+        MaterialMode::Multiply => BlendComponent {
+            src_factor: BlendFactor::Dst,
+            dst_factor: BlendFactor::Zero,
+            operation: BlendOperation::Add,
+        },
+        MaterialMode::ReverseSubtract => BlendComponent {
+            src_factor: BlendFactor::One,
+            dst_factor: BlendFactor::One,
+            operation: BlendOperation::ReverseSubtract,
+        },
+    };
+    Some(BlendState {
+        color,
+        alpha: preserve_alpha,
+    })
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct PipelineKey {
+    blend: Option<wgpu::BlendState>,
+    cull: Option<wgpu::Face>,
+    depth_compare: wgpu::CompareFunction,
+    depth_write: bool,
+}
+
+impl PipelineKey {
+    fn new(state: MaterialState) -> Self {
+        let blend = material_blend(state.mode);
+        Self {
+            blend,
+            cull: match state.cull {
+                CullMode::None => None,
+                CullMode::Front => Some(wgpu::Face::Front),
+                CullMode::Back => Some(wgpu::Face::Back),
+            },
+            depth_compare: match state.depth_test {
+                DepthTest::Less => wgpu::CompareFunction::Less,
+                DepthTest::LessEqual => wgpu::CompareFunction::LessEqual,
+                DepthTest::Always | DepthTest::Disabled => wgpu::CompareFunction::Always,
+            },
+            depth_write: state.depth_test != DepthTest::Disabled
+                && state.depth_write.unwrap_or(blend.is_none()),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct MaterialBindingKey {
+    texture_index: Option<usize>,
+    sampler: SamplerSettings,
+    uniform_bits: [u32; 8],
+}
+
+#[derive(Default)]
+struct DrawQueue {
+    solid: Vec<usize>,
+    transparent: Vec<(usize, f32)>,
 }
 
 struct GpuRenderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
-    pipeline: wgpu::RenderPipeline,
+    pipelines: HashMap<PipelineKey, wgpu::RenderPipeline>,
+    material_bindings: Vec<wgpu::BindGroup>,
     frame_uniform_buffer: wgpu::Buffer,
     frame_bind_group: wgpu::BindGroup,
     batches: Vec<GpuBatch>,
+    draw_queues: BTreeMap<i32, DrawQueue>,
 }
 
 impl GpuRenderer {
@@ -498,6 +627,22 @@ impl GpuRenderer {
         queue: wgpu::Queue,
         scene: &SceneData,
         color_format: wgpu::TextureFormat,
+    ) -> Self {
+        Self::new_with_materials(
+            device,
+            queue,
+            scene,
+            color_format,
+            &MaterialSettings::default(),
+        )
+    }
+
+    fn new_with_materials(
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        scene: &SceneData,
+        color_format: wgpu::TextureFormat,
+        materials: &MaterialSettings,
     ) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("viewer-shader"),
@@ -558,7 +703,7 @@ impl GpuRenderer {
             push_constant_ranges: &[],
         });
 
-        let vertex_layout = wgpu::VertexBufferLayout {
+        let vertex_layouts = [wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<GpuVertex>() as wgpu::BufferAddress,
             step_mode: wgpu::VertexStepMode::Vertex,
             attributes: &[
@@ -583,51 +728,55 @@ impl GpuRenderer {
                     format: wgpu::VertexFormat::Float32x4,
                 },
             ],
-        };
+        }];
 
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("viewer-pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[vertex_layout],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: color_format,
-                    blend: Some(wgpu::BlendState::REPLACE),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                strip_index_format: None,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: None,
-                polygon_mode: wgpu::PolygonMode::Fill,
-                unclipped_depth: false,
-                conservative: false,
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: true,
-                depth_compare: wgpu::CompareFunction::Less,
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState::default(),
-            multiview: None,
-            cache: None,
-        });
+        let make_pipeline = |key: PipelineKey| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("viewer-pipeline"),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &vertex_layouts,
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: color_format,
+                        blend: Some(key.blend.unwrap_or(wgpu::BlendState::REPLACE)),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    strip_index_format: None,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: key.cull,
+                    polygon_mode: wgpu::PolygonMode::Fill,
+                    unclipped_depth: false,
+                    conservative: false,
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled: key.depth_write,
+                    depth_compare: key.depth_compare,
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState::default(),
+                multiview: None,
+                cache: None,
+            })
+        };
 
         let initial_uniforms = FrameUniforms {
             view_proj: Mat4::IDENTITY.to_cols_array_2d(),
             camera_pos: [0.0, 0.0, 1.0, 1.0],
+            diagnostic: DiagnosticMode::Lit as u32,
+            _padding: [0; 3],
         };
         let frame_uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("frame-uniform-buffer"),
@@ -641,17 +790,6 @@ impl GpuRenderer {
                 binding: 0,
                 resource: frame_uniform_buffer.as_entire_binding(),
             }],
-        });
-
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("diffuse-sampler"),
-            address_mode_u: wgpu::AddressMode::Repeat,
-            address_mode_v: wgpu::AddressMode::Repeat,
-            address_mode_w: wgpu::AddressMode::Repeat,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::FilterMode::Linear,
-            ..Default::default()
         });
 
         let fallback_view = upload_texture(
@@ -671,6 +809,11 @@ impl GpuRenderer {
             .map(|tex| upload_texture(&device, &queue, tex))
             .collect();
 
+        let mut pipelines = HashMap::new();
+        let mut samplers = HashMap::new();
+        let mut material_keys = HashMap::new();
+        let mut material_bindings = Vec::new();
+        let mut draw_queues = BTreeMap::<i32, DrawQueue>::new();
         let batches = scene
             .batches
             .iter()
@@ -686,43 +829,76 @@ impl GpuRenderer {
                     contents: bytemuck::cast_slice(&batch.indices),
                     usage: wgpu::BufferUsages::INDEX,
                 });
-                let material_uniform = MaterialUniforms {
-                    diffuse_color: batch.diffuse_color,
+                let state = materials
+                    .batch_overrides
+                    .get(&idx)
+                    .copied()
+                    .unwrap_or_default();
+                let pipeline = PipelineKey::new(state);
+                pipelines
+                    .entry(pipeline)
+                    .or_insert_with(|| make_pipeline(pipeline));
+
+                let material_uniform = MaterialUniforms::new(batch.diffuse_color, state);
+                let key = MaterialBindingKey {
+                    texture_index: batch
+                        .texture_index
+                        .filter(|&index| index < texture_views.len()),
+                    sampler: state.sampler,
+                    uniform_bits: bytemuck::cast(material_uniform),
                 };
-                let material_buffer =
-                    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some(&format!("batch-mat-{idx}")),
-                        contents: bytemuck::bytes_of(&material_uniform),
-                        usage: wgpu::BufferUsages::UNIFORM,
+                let material_binding = *material_keys.entry(key).or_insert_with(|| {
+                    let material_buffer =
+                        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                            label: Some("material-uniform-buffer"),
+                            contents: bytemuck::bytes_of(&material_uniform),
+                            usage: wgpu::BufferUsages::UNIFORM,
+                        });
+                    let texture = key
+                        .texture_index
+                        .map_or(&fallback_view, |index| &texture_views[index]);
+                    let sampler = samplers
+                        .entry(key.sampler)
+                        .or_insert_with(|| make_sampler(&device, key.sampler));
+                    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("material-bind-group"),
+                        layout: &material_bind_group_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: material_buffer.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: wgpu::BindingResource::TextureView(texture),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: wgpu::BindingResource::Sampler(sampler),
+                            },
+                        ],
                     });
-                let tex_view = batch
-                    .texture_index
-                    .and_then(|ti| texture_views.get(ti))
-                    .unwrap_or(&fallback_view);
-                let material_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some(&format!("batch-bg-{idx}")),
-                    layout: &material_bind_group_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: material_buffer.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::TextureView(tex_view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: wgpu::BindingResource::Sampler(&sampler),
-                        },
-                    ],
+                    let binding = material_bindings.len();
+                    material_bindings.push(bind_group);
+                    binding
                 });
+
+                let queue = draw_queues.entry(state.render_order).or_default();
+                let center = if pipeline.blend.is_none() {
+                    queue.solid.push(idx);
+                    Vec3::ZERO
+                } else {
+                    queue.transparent.push((idx, 0.0));
+                    batch_center(batch)
+                };
 
                 GpuBatch {
                     vertex_buffer,
                     index_buffer,
                     index_count: batch.indices.len() as u32,
-                    material_bind_group,
+                    pipeline,
+                    material_binding,
+                    center,
                 }
             })
             .collect();
@@ -730,11 +906,46 @@ impl GpuRenderer {
         Self {
             device,
             queue,
-            pipeline,
+            pipelines,
+            material_bindings,
             frame_uniform_buffer,
             frame_bind_group,
             batches,
+            draw_queues,
         }
+    }
+
+    fn pipeline_count(&self) -> usize {
+        self.pipelines.len()
+    }
+
+    fn material_binding_count(&self) -> usize {
+        self.material_bindings.len()
+    }
+
+    fn encode_with_options(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        color_view: &wgpu::TextureView,
+        depth_view: &wgpu::TextureView,
+        camera: &Camera,
+        [width, height]: [u32; 2],
+        diagnostic: DiagnosticMode,
+    ) {
+        let forward = camera.forward();
+        let eye = camera.eye();
+        for queue in self.draw_queues.values_mut() {
+            for (index, depth) in &mut queue.transparent {
+                *depth = forward.dot(self.batches[*index].center - eye);
+            }
+            queue
+                .transparent
+                .sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        }
+
+        let mut uniforms = camera.uniforms(width, height);
+        uniforms.diagnostic = diagnostic as u32;
+        self.encode_pass(encoder, color_view, depth_view, &uniforms);
     }
 
     fn encode_pass(
@@ -769,15 +980,68 @@ impl GpuRenderer {
             occlusion_query_set: None,
         });
 
-        pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.frame_bind_group, &[]);
-        for batch in &self.batches {
-            pass.set_bind_group(1, &batch.material_bind_group, &[]);
+        let mut current_pipeline = None;
+        let mut current_binding = None;
+        let indices = self.draw_queues.values().flat_map(|queue| {
+            queue
+                .solid
+                .iter()
+                .copied()
+                .chain(queue.transparent.iter().map(|&(index, _)| index))
+        });
+        for index in indices {
+            let batch = &self.batches[index];
+            if current_pipeline != Some(batch.pipeline) {
+                pass.set_pipeline(&self.pipelines[&batch.pipeline]);
+                current_pipeline = Some(batch.pipeline);
+            }
+            if current_binding != Some(batch.material_binding) {
+                pass.set_bind_group(1, &self.material_bindings[batch.material_binding], &[]);
+                current_binding = Some(batch.material_binding);
+            }
             pass.set_vertex_buffer(0, batch.vertex_buffer.slice(..));
             pass.set_index_buffer(batch.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..batch.index_count, 0, 0..1);
+            let instance = index as u32;
+            pass.draw_indexed(0..batch.index_count, 0, instance..instance + 1);
         }
     }
+}
+
+fn batch_center(batch: &SceneBatch) -> Vec3 {
+    let mut positions = batch.indices.iter().filter_map(|&index| {
+        let position = Vec3::from_array(batch.vertices.get(index as usize)?.position);
+        position.is_finite().then_some(position)
+    });
+    let Some(first) = positions.next() else {
+        return Vec3::ZERO;
+    };
+    let (min, max) = positions.fold((first, first), |(min, max), position| {
+        (min.min(position), max.max(position))
+    });
+    min * 0.5 + max * 0.5
+}
+
+fn make_sampler(device: &wgpu::Device, settings: SamplerSettings) -> wgpu::Sampler {
+    let address_mode = |mode| match mode {
+        AddressMode::Repeat => wgpu::AddressMode::Repeat,
+        AddressMode::Clamp => wgpu::AddressMode::ClampToEdge,
+        AddressMode::MirrorRepeat => wgpu::AddressMode::MirrorRepeat,
+    };
+    let filter = match settings.filter {
+        FilterMode::Linear => wgpu::FilterMode::Linear,
+        FilterMode::Nearest => wgpu::FilterMode::Nearest,
+    };
+    device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("diffuse-sampler"),
+        address_mode_u: address_mode(settings.address_u),
+        address_mode_v: address_mode(settings.address_v),
+        address_mode_w: wgpu::AddressMode::Repeat,
+        mag_filter: filter,
+        min_filter: filter,
+        mipmap_filter: filter,
+        ..Default::default()
+    })
 }
 
 /// Render `scene` into an offscreen `Rgba8UnormSrgb` buffer using Orbit mode.
@@ -807,6 +1071,57 @@ pub fn render_offscreen_with_options(
     height: u32,
     options: &CameraOptions,
 ) -> Result<Vec<u8>, ViewerError> {
+    render_offscreen_with_materials(scene, width, height, options, &MaterialSettings::default())
+}
+
+/// Render an offscreen `Rgba8UnormSrgb` image with explicit per-batch material overrides.
+pub fn render_offscreen_with_materials(
+    scene: &SceneData,
+    width: u32,
+    height: u32,
+    options: &CameraOptions,
+    materials: &MaterialSettings,
+) -> Result<Vec<u8>, ViewerError> {
+    let camera = Camera::from_options(scene, options);
+    render_offscreen_with_camera(
+        scene,
+        width,
+        height,
+        &camera,
+        materials,
+        DiagnosticMode::Lit,
+    )
+}
+
+/// Render an offscreen `Rgba8UnormSrgb` image with a prepared camera and render settings.
+pub fn render_offscreen_with_camera(
+    scene: &SceneData,
+    width: u32,
+    height: u32,
+    camera: &Camera,
+    materials: &MaterialSettings,
+    diagnostic: DiagnosticMode,
+) -> Result<Vec<u8>, ViewerError> {
+    render_offscreen_with_stats(scene, width, height, camera, materials, diagnostic)
+        .map(|(pixels, _)| pixels)
+}
+
+/// GPU resource counts for the selected scene and render settings.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RenderStats {
+    pub pipeline_count: usize,
+    pub material_binding_count: usize,
+}
+
+/// Render offscreen and report the number of distinct pipelines and material bindings used.
+pub fn render_offscreen_with_stats(
+    scene: &SceneData,
+    width: u32,
+    height: u32,
+    camera: &Camera,
+    materials: &MaterialSettings,
+    diagnostic: DiagnosticMode,
+) -> Result<(Vec<u8>, RenderStats), ViewerError> {
     if width == 0 || height == 0 {
         return Err(ViewerError::InvalidDimensions { width, height });
     }
@@ -823,7 +1138,8 @@ pub fn render_offscreen_with_options(
     ))?;
 
     let color_format = wgpu::TextureFormat::Rgba8UnormSrgb;
-    let renderer = GpuRenderer::new(device, queue, scene, color_format);
+    let mut renderer =
+        GpuRenderer::new_with_materials(device, queue, scene, color_format, materials);
 
     let color_tex = renderer.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("offscreen-color"),
@@ -842,9 +1158,6 @@ pub fn render_offscreen_with_options(
     let color_view = color_tex.create_view(&wgpu::TextureViewDescriptor::default());
     let depth_view = create_depth_view(&renderer.device, width, height);
 
-    let camera = Camera::from_options(scene, options);
-    let uniforms = camera.uniforms(width, height);
-
     let unpadded_bytes_per_row = width * 4;
     let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
     let padded_bytes_per_row = unpadded_bytes_per_row.div_ceil(align) * align;
@@ -862,7 +1175,14 @@ pub fn render_offscreen_with_options(
         .create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("offscreen-encoder"),
         });
-    renderer.encode_pass(&mut encoder, &color_view, &depth_view, &uniforms);
+    renderer.encode_with_options(
+        &mut encoder,
+        &color_view,
+        &depth_view,
+        camera,
+        [width, height],
+        diagnostic,
+    );
     encoder.copy_texture_to_buffer(
         wgpu::TexelCopyTextureInfo {
             texture: &color_tex,
@@ -905,7 +1225,13 @@ pub fn render_offscreen_with_options(
     drop(mapped);
     readback_buffer.unmap();
 
-    Ok(pixels)
+    Ok((
+        pixels,
+        RenderStats {
+            pipeline_count: renderer.pipeline_count(),
+            material_binding_count: renderer.material_binding_count(),
+        },
+    ))
 }
 
 /// Write tightly packed RGBA8 pixel data to a PNG file.
