@@ -21,6 +21,7 @@ use winit::{
 
 use crate::{
     ViewerError,
+    inspect::{SceneHit, pick_scene},
     material::{
         AddressMode, CullMode, DepthTest, DiagnosticMode, FilterMode, MaterialMode,
         MaterialSettings, MaterialState, SamplerSettings,
@@ -497,6 +498,11 @@ impl Camera {
             }
         }
     }
+
+    /// Find the indexed triangle hit by a ray through the center of the current view.
+    pub fn pick_center<'scene>(&self, scene: &'scene SceneData) -> Option<SceneHit<'scene>> {
+        pick_scene(scene, self.eye().to_array(), self.forward().to_array())
+    }
 }
 
 fn orbit_eye_for(center: Vec3, radius: f32, yaw_deg: f32, pitch_deg: f32, zoom: f32) -> Vec3 {
@@ -622,21 +628,6 @@ struct GpuRenderer {
 }
 
 impl GpuRenderer {
-    fn new(
-        device: wgpu::Device,
-        queue: wgpu::Queue,
-        scene: &SceneData,
-        color_format: wgpu::TextureFormat,
-    ) -> Self {
-        Self::new_with_materials(
-            device,
-            queue,
-            scene,
-            color_format,
-            &MaterialSettings::default(),
-        )
-    }
-
     fn new_with_materials(
         device: wgpu::Device,
         queue: wgpu::Queue,
@@ -1310,6 +1301,8 @@ pub struct WindowOptions {
     pub max_frames: Option<u32>,
     /// Continuously draw and report frame timings, scene counts, and camera pose.
     pub diagnostics: bool,
+    pub materials: MaterialSettings,
+    pub diagnostic_mode: DiagnosticMode,
 }
 
 /// Open an interactive native window with custom camera and diagnostic settings.
@@ -1327,7 +1320,12 @@ pub fn run_window_with_render_options(
     let mut app = ViewerApp::new(scene, width, height, options);
     event_loop.run_app(&mut app)?;
     if let (Some(diagnostics), Some(state)) = (&mut app.diagnostics, &app.state) {
-        diagnostics.report(state, &app.scene.model_name, &app.camera);
+        diagnostics.report(
+            state,
+            &app.scene.model_name,
+            &app.camera,
+            app.diagnostic_mode,
+        );
     }
     if let Some(err) = app.fatal_error {
         return Err(err);
@@ -1343,8 +1341,8 @@ struct WindowState {
     renderer: GpuRenderer,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 /// Counts of geometry and textures submitted by the viewer.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct SceneCounts {
     pub draws: usize,
     pub triangles: usize,
@@ -1426,7 +1424,13 @@ impl WindowDiagnostics {
         }
     }
 
-    fn report(&mut self, state: &WindowState, name: &str, camera: &Camera) {
+    fn report(
+        &mut self,
+        state: &WindowState,
+        name: &str,
+        camera: &Camera,
+        diagnostic: DiagnosticMode,
+    ) {
         let Some(report) = self.timing.take_report() else {
             return;
         };
@@ -1444,19 +1448,22 @@ impl WindowDiagnostics {
         } = self.scene;
         let [x, y, z] = camera.eye().to_array();
         let mode = camera.mode();
+        let diagnostic = diagnostic.name();
         let (yaw, pitch) = (camera.yaw_deg(), camera.pitch_deg());
         let (width, height) = (state.config.width, state.config.height);
+        let pipelines = state.renderer.pipeline_count();
+        let material_bindings = state.renderer.material_binding_count();
         eprintln!(
-            "Viewer frames={} fps={fps} frame_ms={frame_ms} cpu_render_ms={:.2} viewport={width}x{height} draws={draws} triangles={triangles} vertices={vertices} textures={textures} camera={mode:?} eye=({x:.3},{y:.3},{z:.3}) yaw={yaw:.2} pitch={pitch:.2}",
+            "Viewer frames={} fps={fps} frame_ms={frame_ms} cpu_render_ms={:.2} view={diagnostic} viewport={width}x{height} draws={draws} triangles={triangles} vertices={vertices} textures={textures} pipelines={pipelines} material_bindings={material_bindings} camera={mode:?} eye=({x:.3},{y:.3},{z:.3}) yaw={yaw:.2} pitch={pitch:.2}",
             report.frames, report.render_ms
         );
         state.window.set_title(&format!(
-            "Back2Frights Viewer — {name} | {fps} FPS | {draws} draws | {triangles} tris | {mode:?}"
+            "Back2Frights Viewer — {name} | {fps} FPS | {draws} draws | {triangles} tris | {mode:?} | {diagnostic}"
         ));
     }
 }
 
-struct ViewerApp {
+struct ViewerApp<'options> {
     scene: SceneData,
     width: u32,
     height: u32,
@@ -1469,12 +1476,14 @@ struct ViewerApp {
     last_cursor: Option<(f64, f64)>,
     last_tick: Instant,
     diagnostics: Option<WindowDiagnostics>,
+    materials: &'options MaterialSettings,
+    diagnostic_mode: DiagnosticMode,
     state: Option<WindowState>,
     fatal_error: Option<ViewerError>,
 }
 
-impl ViewerApp {
-    fn new(scene: SceneData, width: u32, height: u32, options: &WindowOptions) -> Self {
+impl<'options> ViewerApp<'options> {
+    fn new(scene: SceneData, width: u32, height: u32, options: &'options WindowOptions) -> Self {
         let camera = Camera::from_options_with_orbit(&scene, &options.camera, &options.orbit);
         let diagnostics = options.diagnostics.then(|| WindowDiagnostics::new(&scene));
         Self {
@@ -1490,6 +1499,8 @@ impl ViewerApp {
             last_cursor: None,
             last_tick: Instant::now(),
             diagnostics,
+            materials: &options.materials,
+            diagnostic_mode: options.diagnostic_mode,
             state: None,
             fatal_error: None,
         }
@@ -1510,7 +1521,7 @@ impl ViewerApp {
 
     fn init_window(&mut self, event_loop: &ActiveEventLoop) -> Result<(), ViewerError> {
         let attrs = Window::default_attributes()
-            .with_title(format!("Back2Frights Viewer — {}", self.scene.model_name))
+            .with_title(self.window_title())
             .with_inner_size(PhysicalSize::new(self.width, self.height));
         let window = Arc::new(event_loop.create_window(attrs)?);
 
@@ -1548,7 +1559,13 @@ impl ViewerApp {
         surface.configure(&device, &config);
 
         let depth_view = create_depth_view(&device, config.width, config.height);
-        let renderer = GpuRenderer::new(device, queue, &self.scene, config.format);
+        let renderer = GpuRenderer::new_with_materials(
+            device,
+            queue,
+            &self.scene,
+            config.format,
+            self.materials,
+        );
 
         window.request_redraw();
         self.state = Some(WindowState {
@@ -1615,10 +1632,6 @@ impl ViewerApp {
         let view = output
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
-        let uniforms = self
-            .camera
-            .uniforms(state.config.width, state.config.height);
-
         let mut encoder =
             state
                 .renderer
@@ -1626,16 +1639,26 @@ impl ViewerApp {
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("window-encoder"),
                 });
-        state
-            .renderer
-            .encode_pass(&mut encoder, &view, &state.depth_view, &uniforms);
+        state.renderer.encode_with_options(
+            &mut encoder,
+            &view,
+            &state.depth_view,
+            &self.camera,
+            [state.config.width, state.config.height],
+            self.diagnostic_mode,
+        );
         state.renderer.queue.submit(Some(encoder.finish()));
         output.present();
 
         if let Some(diagnostics) = &mut self.diagnostics {
             diagnostics.timing.record(now, Instant::now());
             if diagnostics.timing.elapsed >= std::time::Duration::from_secs(1) {
-                diagnostics.report(state, &self.scene.model_name, &self.camera);
+                diagnostics.report(
+                    state,
+                    &self.scene.model_name,
+                    &self.camera,
+                    self.diagnostic_mode,
+                );
             }
         }
         self.rendered_frames = self.rendered_frames.saturating_add(1);
@@ -1659,15 +1682,43 @@ impl ViewerApp {
             return;
         };
         eprintln!(
-            "Camera arguments {} --width={} --height={}",
+            "Camera arguments {} --width={} --height={} --view={}",
             self.camera.reproduction_args(),
             state.config.width,
-            state.config.height
+            state.config.height,
+            self.diagnostic_mode.name(),
         );
+    }
+
+    fn inspect_camera(&self) {
+        match self.camera.pick_center(&self.scene) {
+            Some(hit) => {
+                let material = self
+                    .materials
+                    .batch_overrides
+                    .get(&hit.batch_index)
+                    .copied()
+                    .unwrap_or_default();
+                eprintln!("Inspection {hit}, material {material:?}");
+            }
+            None => eprintln!("Inspection center ray missed scene geometry"),
+        }
+    }
+
+    fn window_title(&self) -> String {
+        let name = &self.scene.model_name;
+        if self.diagnostic_mode == DiagnosticMode::Lit {
+            format!("Back2Frights Viewer — {name}")
+        } else {
+            format!(
+                "Back2Frights Viewer — {name} | {}",
+                self.diagnostic_mode.name()
+            )
+        }
     }
 }
 
-impl ApplicationHandler for ViewerApp {
+impl ApplicationHandler for ViewerApp<'_> {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.state.is_none()
             && let Err(err) = self.init_window(event_loop)
@@ -1732,7 +1783,17 @@ impl ApplicationHandler for ViewerApp {
                         self.held_keys.insert(code);
                         match code {
                             KeyCode::Escape => event_loop.exit(),
+                            KeyCode::KeyI if !event.repeat => self.inspect_camera(),
                             KeyCode::KeyP if !event.repeat => self.print_camera(),
+                            KeyCode::KeyV if !event.repeat => {
+                                self.diagnostic_mode = self.diagnostic_mode.next();
+                                if self.diagnostics.is_none()
+                                    && let Some(state) = &self.state
+                                {
+                                    state.window.set_title(&self.window_title());
+                                }
+                                self.request_redraw();
+                            }
                             KeyCode::KeyR if !event.repeat => {
                                 self.camera.reset();
                                 self.request_redraw();

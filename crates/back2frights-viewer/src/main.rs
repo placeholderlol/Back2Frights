@@ -1,11 +1,16 @@
 #![forbid(unsafe_code)]
 
-use std::path::PathBuf;
+use std::{path::PathBuf, time::Instant};
 
 use back2frights_viewer::{
     CameraMode, CameraOptions, DEFAULT_HEIGHT, DEFAULT_PITCH_DEG, DEFAULT_WIDTH, DEFAULT_YAW_DEG,
     HunkSelector, LevelLoadOptions, SceneData, SceneSource, list_sources_from_packfile,
-    render_offscreen_with_options, run_window_with_options, write_png,
+    material::{DiagnosticMode, MaterialSettings},
+    renderer::{
+        Camera, OrbitOptions, SceneCounts, WindowOptions, render_offscreen_with_stats,
+        run_window_with_render_options,
+    },
+    write_png,
 };
 use clap::{ArgGroup, Parser, ValueEnum};
 
@@ -20,6 +25,25 @@ impl From<CliCameraMode> for CameraMode {
         match mode {
             CliCameraMode::Orbit => Self::Orbit,
             CliCameraMode::Fly => Self::FreeFly,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+enum CliDiagnosticMode {
+    Lit,
+    Unlit,
+    Normals,
+    Batches,
+}
+
+impl From<CliDiagnosticMode> for DiagnosticMode {
+    fn from(mode: CliDiagnosticMode) -> Self {
+        match mode {
+            CliDiagnosticMode::Lit => Self::Lit,
+            CliDiagnosticMode::Unlit => Self::Unlit,
+            CliDiagnosticMode::Normals => Self::Normals,
+            CliDiagnosticMode::Batches => Self::Batches,
         }
     }
 }
@@ -103,6 +127,14 @@ struct Cli {
     #[arg(long, allow_hyphen_values = true, value_parser = parse_vec3)]
     eye: Option<[f32; 3]>,
 
+    /// Orbit target as `X,Y,Z` (defaults to the center of the scene)
+    #[arg(long, allow_hyphen_values = true, value_parser = parse_vec3)]
+    orbit_target: Option<[f32; 3]>,
+
+    /// Orbit distance multiplier relative to the default scene framing
+    #[arg(long, default_value_t = 1.0, value_parser = parse_orbit_zoom)]
+    orbit_zoom: f32,
+
     /// Base free-fly movement speed in world units/sec
     #[arg(long)]
     move_speed: Option<f32>,
@@ -118,6 +150,43 @@ struct Cli {
     /// Exit the interactive window automatically after N rendered frames
     #[arg(long)]
     max_frames: Option<u32>,
+
+    /// Show measured FPS and render statistics, or report stats for an offscreen render
+    #[arg(long)]
+    diagnostics: bool,
+
+    /// Initial render view
+    #[arg(long, value_enum, default_value = "lit")]
+    view: CliDiagnosticMode,
+
+    /// Print the closest geometry hit along the initial camera's center ray
+    #[arg(long)]
+    inspect: bool,
+}
+
+impl Cli {
+    fn camera_settings(&self) -> (CameraOptions, OrbitOptions) {
+        let mode = self
+            .camera
+            .map(CameraMode::from)
+            .unwrap_or(if self.eye.is_some() {
+                CameraMode::FreeFly
+            } else {
+                CameraMode::Orbit
+            });
+        let camera = CameraOptions {
+            mode,
+            yaw_deg: self.yaw,
+            pitch_deg: self.pitch,
+            eye: self.eye,
+            move_speed: self.move_speed,
+        };
+        let orbit = OrbitOptions {
+            target: self.orbit_target,
+            zoom: self.orbit_zoom,
+        };
+        (camera, orbit)
+    }
 }
 
 fn parse_vec3(raw: &str) -> Result<[f32; 3], String> {
@@ -142,6 +211,14 @@ fn parse_vec3(raw: &str) -> Result<[f32; 3], String> {
     ])
 }
 
+fn parse_orbit_zoom(raw: &str) -> Result<f32, String> {
+    let zoom = raw.parse().map_err(|err| format!("invalid float: {err}"))?;
+    if !(0.15..=8.0).contains(&zoom) {
+        return Err("orbit zoom must be between 0.15 and 8".into());
+    }
+    Ok(zoom)
+}
+
 fn main() {
     if let Err(err) = run() {
         eprintln!("error: {err}");
@@ -151,6 +228,7 @@ fn main() {
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
+    let (camera_options, orbit) = cli.camera_settings();
     let primary = if let Some(index) = cli.entry {
         SceneSource::Hunk(HunkSelector::Entry(index))
     } else if let Some(stem) = cli.hunk {
@@ -256,24 +334,58 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
-    let mode = cli
-        .camera
-        .map(CameraMode::from)
-        .unwrap_or(if cli.eye.is_some() {
-            CameraMode::FreeFly
-        } else {
-            CameraMode::Orbit
-        });
-    let camera_options = CameraOptions {
-        mode,
-        yaw_deg: cli.yaw,
-        pitch_deg: cli.pitch,
-        eye: cli.eye,
-        move_speed: cli.move_speed,
-    };
+    let camera = Camera::from_options_with_orbit(&scene, &camera_options, &orbit);
+    let materials = MaterialSettings::default();
+    let diagnostic_mode = DiagnosticMode::from(cli.view);
+
+    if cli.inspect {
+        match camera.pick_center(&scene) {
+            Some(hit) => {
+                let material = materials
+                    .batch_overrides
+                    .get(&hit.batch_index)
+                    .copied()
+                    .unwrap_or_default();
+                eprintln!("Inspection {hit}, material {material:?}");
+            }
+            None => eprintln!("Inspection center ray missed scene geometry"),
+        }
+    }
 
     if let Some(screenshot_path) = cli.screenshot {
-        let rgba = render_offscreen_with_options(&scene, cli.width, cli.height, &camera_options)?;
+        let started = cli.diagnostics.then(Instant::now);
+        let (rgba, stats) = render_offscreen_with_stats(
+            &scene,
+            cli.width,
+            cli.height,
+            &camera,
+            &materials,
+            diagnostic_mode,
+        )?;
+        if let Some(started) = started {
+            let SceneCounts {
+                draws,
+                triangles,
+                vertices,
+                textures,
+            } = SceneCounts::from_scene(&scene);
+            eprintln!(
+                "Offscreen render_ms={:.2} view={} viewport={}x{} draws={draws} triangles={triangles} vertices={vertices} textures={textures} pipelines={} material_bindings={}",
+                started.elapsed().as_secs_f64() * 1_000.0,
+                diagnostic_mode.name(),
+                cli.width,
+                cli.height,
+                stats.pipeline_count,
+                stats.material_binding_count,
+            );
+            eprintln!(
+                "Camera arguments {} --width={} --height={} --view={}",
+                camera.reproduction_args(),
+                cli.width,
+                cli.height,
+                diagnostic_mode.name(),
+            );
+        }
         write_png(&screenshot_path, cli.width, cli.height, &rgba)?;
         eprintln!(
             "Wrote {}x{} screenshot to {}",
@@ -282,14 +394,68 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             screenshot_path.display()
         );
     } else {
-        run_window_with_options(
+        run_window_with_render_options(
             scene,
             cli.width,
             cli.height,
-            &camera_options,
-            cli.max_frames,
+            &WindowOptions {
+                camera: camera_options,
+                orbit,
+                max_frames: cli.max_frames,
+                diagnostics: cli.diagnostics,
+                materials,
+                diagnostic_mode,
+            },
         )?;
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn printed_camera_arguments_recreate_orbit_and_fly_views() {
+        let scene = SceneData {
+            model_name: "Camera CLI fixture".to_owned(),
+            batches: Vec::new(),
+            textures: Vec::new(),
+            bounds_min: [-10.0; 3],
+            bounds_max: [10.0; 3],
+            center: [0.0; 3],
+            radius: 10.0,
+            missing_textures: Vec::new(),
+        };
+        let mut original = Camera::from_options_with_orbit(
+            &scene,
+            &CameraOptions::default(),
+            &OrbitOptions {
+                target: Some([-2.5, 3.25, 7.0]),
+                zoom: 0.83,
+            },
+        );
+
+        for mode in [CameraMode::Orbit, CameraMode::FreeFly] {
+            original.apply_mouse_drag(37.0, -79.0);
+            original.apply_mouse_wheel(1.25);
+            let args = original.reproduction_args();
+            let cli = Cli::try_parse_from(
+                ["viewer", "--packfile", "fixture.dat", "--entry", "1"]
+                    .into_iter()
+                    .chain(args.split_whitespace()),
+            )
+            .unwrap();
+            let (camera_options, orbit) = cli.camera_settings();
+            let recreated = Camera::from_options_with_orbit(&scene, &camera_options, &orbit);
+            assert_eq!(mode, recreated.mode());
+            assert_eq!(original.view_matrix(), recreated.view_matrix());
+            assert_eq!(
+                original.proj_matrix(1280, 720),
+                recreated.proj_matrix(1280, 720)
+            );
+            original.toggle_mode();
+        }
+    }
 }
