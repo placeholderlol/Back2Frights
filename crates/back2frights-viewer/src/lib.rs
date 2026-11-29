@@ -11,12 +11,15 @@ use back2frights_packfile::assets::{GraphicsError, HunkError};
 use thiserror::Error;
 
 pub use renderer::{
-    DEFAULT_HEIGHT, DEFAULT_PITCH_DEG, DEFAULT_WIDTH, DEFAULT_YAW_DEG, render_offscreen,
-    run_window, write_png,
+    Camera, CameraMode, CameraOptions, DEFAULT_HEIGHT, DEFAULT_PITCH_DEG, DEFAULT_WIDTH,
+    DEFAULT_YAW_DEG, angles_from_forward, forward_from_angles, render_offscreen,
+    render_offscreen_with_options, right_from_forward, run_window, run_window_with_options,
+    write_png,
 };
 pub use scene::{
-    GpuVertex, HunkListing, HunkSelector, ModelSummary, SceneBatch, SceneData, SceneLoadOptions,
-    SceneTexture, TextureSummary, list_hunks_from_bytes, list_hunks_from_packfile,
+    GpuVertex, HunkListing, HunkSelector, IDENTITY_TRANSFORM, ModelInstance, ModelSummary,
+    SceneBatch, SceneData, SceneLoadOptions, SceneTexture, TextureSummary, collect_textures,
+    list_hunks_from_bytes, list_hunks_from_packfile,
 };
 
 /// Errors returned while loading packfile scenes or rendering them with `wgpu`.
