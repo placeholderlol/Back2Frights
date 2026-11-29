@@ -1,4 +1,4 @@
-use std::{fs::File, io::BufWriter, path::Path, sync::Arc, time::Instant};
+use std::{collections::HashSet, fs::File, io::BufWriter, path::Path, sync::Arc, time::Instant};
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
@@ -43,67 +43,387 @@ struct MaterialUniforms {
     diffuse_color: [f32; 4],
 }
 
-struct Camera {
+/// Camera interaction mode.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum CameraMode {
+    #[default]
+    Orbit,
+    FreeFly,
+}
+
+/// Configuration for initializing a viewer camera.
+#[derive(Clone, Debug)]
+pub struct CameraOptions {
+    pub mode: CameraMode,
+    pub yaw_deg: f32,
+    pub pitch_deg: f32,
+    pub eye: Option<[f32; 3]>,
+    pub move_speed: Option<f32>,
+}
+
+impl Default for CameraOptions {
+    fn default() -> Self {
+        Self {
+            mode: CameraMode::Orbit,
+            yaw_deg: DEFAULT_YAW_DEG,
+            pitch_deg: DEFAULT_PITCH_DEG,
+            eye: None,
+            move_speed: None,
+        }
+    }
+}
+
+/// Compute a unit forward vector in D3D9 left-handed coordinates (`+Y` up, `+Z` forward at 0,0).
+pub fn forward_from_angles(yaw_deg: f32, pitch_deg: f32) -> Vec3 {
+    let yaw = yaw_deg.to_radians();
+    let pitch = pitch_deg.to_radians();
+    Vec3::new(
+        pitch.cos() * yaw.sin(),
+        pitch.sin(),
+        pitch.cos() * yaw.cos(),
+    )
+    .normalize()
+}
+
+/// Compute the screen-right unit vector in D3D9 left-handed view space (`Vec3::Y x forward`).
+pub fn right_from_forward(forward: Vec3) -> Vec3 {
+    Vec3::Y.cross(forward).normalize_or(Vec3::X)
+}
+
+/// Recover `(yaw_deg, pitch_deg)` from a view direction vector.
+pub fn angles_from_forward(forward: Vec3) -> (f32, f32) {
+    let dir = forward.normalize_or(Vec3::Z);
+    let pitch_deg = dir
+        .y
+        .clamp(-1.0, 1.0)
+        .asin()
+        .to_degrees()
+        .clamp(-89.0, 89.0);
+    let yaw_deg = dir.x.atan2(dir.z).to_degrees();
+    (yaw_deg, pitch_deg)
+}
+
+/// Orbit and Free-Fly camera in Direct3D 9 left-handed coordinates.
+#[derive(Clone, Debug)]
+pub struct Camera {
+    mode: CameraMode,
     center: Vec3,
     radius: f32,
     yaw_deg: f32,
     pitch_deg: f32,
     zoom: f32,
+    fly_eye: Vec3,
+    fly_yaw_deg: f32,
+    fly_pitch_deg: f32,
+    fly_speed: f32,
+    initial_mode: CameraMode,
+    initial_center: Vec3,
     initial_yaw_deg: f32,
     initial_pitch_deg: f32,
+    initial_fly_eye: Vec3,
+    initial_fly_yaw_deg: f32,
+    initial_fly_pitch_deg: f32,
+    initial_fly_speed: f32,
     turntable: bool,
 }
 
 impl Camera {
-    fn new(scene: &SceneData, yaw_deg: f32, pitch_deg: f32) -> Self {
+    /// Create an orbit camera targeting `scene.center`.
+    pub fn new(scene: &SceneData, yaw_deg: f32, pitch_deg: f32) -> Self {
+        Self::from_options(
+            scene,
+            &CameraOptions {
+                yaw_deg,
+                pitch_deg,
+                ..Default::default()
+            },
+        )
+    }
+
+    /// Create a camera configured by [`CameraOptions`].
+    pub fn from_options(scene: &SceneData, options: &CameraOptions) -> Self {
+        let center = Vec3::from_array(scene.center);
+        let radius = scene.radius.max(1e-3);
+        let clamped_pitch = options.pitch_deg.clamp(-89.0, 89.0);
+        let default_orbit_eye = orbit_eye_for(center, radius, options.yaw_deg, clamped_pitch, 1.0);
+        let (fly_eye, fly_yaw_deg, fly_pitch_deg) = if let Some(eye) = options.eye {
+            (Vec3::from_array(eye), options.yaw_deg, clamped_pitch)
+        } else {
+            let dir = (center - default_orbit_eye).normalize_or(Vec3::Z);
+            let (yaw, pitch) = angles_from_forward(dir);
+            (default_orbit_eye, yaw, pitch)
+        };
+        let fly_speed = options
+            .move_speed
+            .unwrap_or_else(|| (radius * 0.25).clamp(4.0, 40.0));
+
         Self {
-            center: Vec3::from_array(scene.center),
-            radius: scene.radius.max(1e-3),
-            yaw_deg,
-            pitch_deg: pitch_deg.clamp(-89.0, 89.0),
+            mode: options.mode,
+            center,
+            radius,
+            yaw_deg: options.yaw_deg,
+            pitch_deg: clamped_pitch,
             zoom: 1.0,
-            initial_yaw_deg: yaw_deg,
-            initial_pitch_deg: pitch_deg.clamp(-89.0, 89.0),
+            fly_eye,
+            fly_yaw_deg,
+            fly_pitch_deg,
+            fly_speed,
+            initial_mode: options.mode,
+            initial_center: center,
+            initial_yaw_deg: options.yaw_deg,
+            initial_pitch_deg: clamped_pitch,
+            initial_fly_eye: fly_eye,
+            initial_fly_yaw_deg: fly_yaw_deg,
+            initial_fly_pitch_deg: fly_pitch_deg,
+            initial_fly_speed: fly_speed,
             turntable: false,
         }
     }
 
-    fn reset(&mut self) {
+    pub fn mode(&self) -> CameraMode {
+        self.mode
+    }
+
+    pub fn eye(&self) -> Vec3 {
+        match self.mode {
+            CameraMode::Orbit => self.orbit_eye_and_distance().0,
+            CameraMode::FreeFly => self.fly_eye,
+        }
+    }
+
+    pub fn center(&self) -> Vec3 {
+        self.center
+    }
+
+    pub fn yaw_deg(&self) -> f32 {
+        match self.mode {
+            CameraMode::Orbit => self.yaw_deg,
+            CameraMode::FreeFly => self.fly_yaw_deg,
+        }
+    }
+
+    pub fn pitch_deg(&self) -> f32 {
+        match self.mode {
+            CameraMode::Orbit => self.pitch_deg,
+            CameraMode::FreeFly => self.fly_pitch_deg,
+        }
+    }
+
+    pub fn fly_speed(&self) -> f32 {
+        self.fly_speed
+    }
+
+    pub fn forward(&self) -> Vec3 {
+        match self.mode {
+            CameraMode::Orbit => (self.center - self.eye()).normalize_or(Vec3::Z),
+            CameraMode::FreeFly => forward_from_angles(self.fly_yaw_deg, self.fly_pitch_deg),
+        }
+    }
+
+    pub fn right(&self) -> Vec3 {
+        right_from_forward(self.forward())
+    }
+
+    /// Reset the camera to its initial mode, pose, and speed.
+    pub fn reset(&mut self) {
+        self.mode = self.initial_mode;
+        self.center = self.initial_center;
         self.yaw_deg = self.initial_yaw_deg;
         self.pitch_deg = self.initial_pitch_deg;
         self.zoom = 1.0;
+        self.fly_eye = self.initial_fly_eye;
+        self.fly_yaw_deg = self.initial_fly_yaw_deg;
+        self.fly_pitch_deg = self.initial_fly_pitch_deg;
+        self.fly_speed = self.initial_fly_speed;
+        self.turntable = false;
     }
 
-    fn eye_and_distance(&self) -> (Vec3, f32) {
+    /// Toggle between [`CameraMode::Orbit`] and [`CameraMode::FreeFly`] without jumping the view.
+    ///
+    /// When switching `FreeFly -> Orbit`, updates `center` to `eye + forward * orbit_distance`
+    /// and derives orbit `(yaw_deg, pitch_deg)` from `-forward` so the view remains continuous.
+    pub fn toggle_mode(&mut self) {
+        match self.mode {
+            CameraMode::Orbit => {
+                let (eye, _) = self.orbit_eye_and_distance();
+                let dir = (self.center - eye).normalize_or(Vec3::Z);
+                let (yaw, pitch) = angles_from_forward(dir);
+                self.fly_eye = eye;
+                self.fly_yaw_deg = yaw;
+                self.fly_pitch_deg = pitch;
+                self.turntable = false;
+                self.mode = CameraMode::FreeFly;
+            }
+            CameraMode::FreeFly => {
+                let (_, orbit_distance) = self.orbit_eye_and_distance();
+                let forward = forward_from_angles(self.fly_yaw_deg, self.fly_pitch_deg);
+                self.center = self.fly_eye + forward * orbit_distance;
+                let (yaw, pitch) = angles_from_forward(-forward);
+                self.yaw_deg = yaw;
+                self.pitch_deg = pitch;
+                self.mode = CameraMode::Orbit;
+            }
+        }
+    }
+
+    /// Advance Free-Fly camera position based on held movement keys and elapsed seconds `dt`.
+    pub fn apply_free_fly_movement(&mut self, keys: &HashSet<KeyCode>, dt: f32) -> bool {
+        if self.mode != CameraMode::FreeFly || dt <= 0.0 {
+            return false;
+        }
+        let forward = forward_from_angles(self.fly_yaw_deg, self.fly_pitch_deg);
+        let right = right_from_forward(forward);
+
+        let mut move_dir = Vec3::ZERO;
+        if keys.contains(&KeyCode::KeyW) {
+            move_dir += forward;
+        }
+        if keys.contains(&KeyCode::KeyS) {
+            move_dir -= forward;
+        }
+        if keys.contains(&KeyCode::KeyD) {
+            move_dir += right;
+        }
+        if keys.contains(&KeyCode::KeyA) {
+            move_dir -= right;
+        }
+        if keys.contains(&KeyCode::KeyE) || keys.contains(&KeyCode::Space) {
+            move_dir += Vec3::Y;
+        }
+        if keys.contains(&KeyCode::KeyQ)
+            || keys.contains(&KeyCode::ControlLeft)
+            || keys.contains(&KeyCode::ControlRight)
+        {
+            move_dir -= Vec3::Y;
+        }
+
+        if move_dir.length_squared() <= 0.0 {
+            return false;
+        }
+
+        let boost = if keys.contains(&KeyCode::ShiftLeft) || keys.contains(&KeyCode::ShiftRight) {
+            3.0
+        } else {
+            1.0
+        };
+        self.fly_eye += move_dir.normalize() * (self.fly_speed * boost * dt);
+        true
+    }
+
+    /// Apply pointer drag delta `(dx, dy)` in pixels for the active camera mode.
+    pub fn apply_mouse_drag(&mut self, dx: f32, dy: f32) {
+        match self.mode {
+            CameraMode::Orbit => {
+                // In left-handed view space (+X is screen left at yaw=0),
+                // increasing yaw orbits the camera left so dragging right spins the model right.
+                self.yaw_deg += dx * 0.4;
+                self.pitch_deg = (self.pitch_deg + dy * 0.4).clamp(-89.0, 89.0);
+            }
+            CameraMode::FreeFly => {
+                self.fly_yaw_deg += dx * 0.25;
+                self.fly_pitch_deg = (self.fly_pitch_deg - dy * 0.25).clamp(-89.0, 89.0);
+            }
+        }
+    }
+
+    /// Apply mouse wheel delta for zoom (`Orbit`) or movement speed (`FreeFly`).
+    pub fn apply_mouse_wheel(&mut self, scroll: f32) {
+        match self.mode {
+            CameraMode::Orbit => {
+                self.zoom = (self.zoom * (1.0 - scroll * 0.1)).clamp(0.15, 8.0);
+            }
+            CameraMode::FreeFly => {
+                let scale = (1.0 + scroll * 0.15).clamp(0.25, 4.0);
+                self.fly_speed = (self.fly_speed * scale).clamp(0.5, 500.0);
+            }
+        }
+    }
+
+    fn orbit_eye_and_distance(&self) -> (Vec3, f32) {
         let half_fov = (FOV_DEG * 0.5).to_radians();
         let base_distance = (self.radius / half_fov.sin()) * 1.15;
         let distance = base_distance * self.zoom;
-        let yaw = self.yaw_deg.to_radians();
-        let pitch = self.pitch_deg.to_radians();
-        let offset = Vec3::new(
-            pitch.cos() * yaw.sin(),
-            pitch.sin(),
-            pitch.cos() * yaw.cos(),
-        ) * distance;
-        (self.center + offset, distance)
+        let eye = orbit_eye_for(
+            self.center,
+            self.radius,
+            self.yaw_deg,
+            self.pitch_deg,
+            self.zoom,
+        );
+        (eye, distance)
+    }
+
+    /// Compute the D3D9 left-handed view matrix.
+    pub fn view_matrix(&self) -> Mat4 {
+        match self.mode {
+            CameraMode::Orbit => {
+                let (eye, _) = self.orbit_eye_and_distance();
+                Mat4::look_at_lh(eye, self.center, Vec3::Y)
+            }
+            CameraMode::FreeFly => {
+                let forward = forward_from_angles(self.fly_yaw_deg, self.fly_pitch_deg);
+                Mat4::look_at_lh(self.fly_eye, self.fly_eye + forward, Vec3::Y)
+            }
+        }
+    }
+
+    /// Compute the D3D9 left-handed perspective projection matrix.
+    pub fn proj_matrix(&self, width: u32, height: u32) -> Mat4 {
+        let aspect = (width.max(1) as f32) / (height.max(1) as f32);
+        let (near, far) = match self.mode {
+            CameraMode::Orbit => {
+                let (_, distance) = self.orbit_eye_and_distance();
+                let near = (distance - self.radius * 2.0)
+                    .max(self.radius * 0.01)
+                    .max(0.001);
+                let far = distance + self.radius * 4.0 + 10.0;
+                (near, far)
+            }
+            CameraMode::FreeFly => {
+                let near = (self.radius * 0.002).clamp(0.05, 0.5);
+                let far = (self.radius * 8.0).max(2000.0);
+                (near, far)
+            }
+        };
+        Mat4::perspective_lh(FOV_DEG.to_radians(), aspect, near, far)
     }
 
     fn uniforms(&self, width: u32, height: u32) -> FrameUniforms {
-        let (eye, distance) = self.eye_and_distance();
-        let aspect = (width.max(1) as f32) / (height.max(1) as f32);
-        let near = (distance - self.radius * 2.0)
-            .max(self.radius * 0.01)
-            .max(0.001);
-        let far = distance + self.radius * 4.0 + 10.0;
-        // D3D9 assets use a left-handed coordinate system (+Y up, +Z forward).
-        let view = Mat4::look_at_lh(eye, self.center, Vec3::Y);
-        let proj = Mat4::perspective_lh(FOV_DEG.to_radians(), aspect, near, far);
+        let eye = self.eye();
+        let view = self.view_matrix();
+        let proj = self.proj_matrix(width, height);
         let view_proj = proj * view;
         FrameUniforms {
             view_proj: view_proj.to_cols_array_2d(),
             camera_pos: [eye.x, eye.y, eye.z, 1.0],
         }
     }
+}
+
+fn orbit_eye_for(center: Vec3, radius: f32, yaw_deg: f32, pitch_deg: f32, zoom: f32) -> Vec3 {
+    let half_fov = (FOV_DEG * 0.5).to_radians();
+    let base_distance = (radius / half_fov.sin()) * 1.15;
+    let distance = base_distance * zoom;
+    center + forward_from_angles(yaw_deg, pitch_deg) * distance
+}
+
+fn is_free_fly_movement_key(code: KeyCode) -> bool {
+    matches!(
+        code,
+        KeyCode::KeyW
+            | KeyCode::KeyS
+            | KeyCode::KeyA
+            | KeyCode::KeyD
+            | KeyCode::KeyE
+            | KeyCode::KeyQ
+            | KeyCode::Space
+            | KeyCode::ControlLeft
+            | KeyCode::ControlRight
+    )
+}
+
+fn has_free_fly_movement_key(keys: &HashSet<KeyCode>) -> bool {
+    keys.iter().copied().any(is_free_fly_movement_key)
 }
 
 struct GpuBatch {
@@ -410,13 +730,32 @@ impl GpuRenderer {
     }
 }
 
-/// Render `scene` into an offscreen `Rgba8UnormSrgb` buffer and return tightly packed RGBA8 pixels.
+/// Render `scene` into an offscreen `Rgba8UnormSrgb` buffer using Orbit mode.
 pub fn render_offscreen(
     scene: &SceneData,
     width: u32,
     height: u32,
     yaw_deg: f32,
     pitch_deg: f32,
+) -> Result<Vec<u8>, ViewerError> {
+    render_offscreen_with_options(
+        scene,
+        width,
+        height,
+        &CameraOptions {
+            yaw_deg,
+            pitch_deg,
+            ..Default::default()
+        },
+    )
+}
+
+/// Render `scene` into an offscreen `Rgba8UnormSrgb` buffer using the provided [`CameraOptions`].
+pub fn render_offscreen_with_options(
+    scene: &SceneData,
+    width: u32,
+    height: u32,
+    options: &CameraOptions,
 ) -> Result<Vec<u8>, ViewerError> {
     if width == 0 || height == 0 {
         return Err(ViewerError::InvalidDimensions { width, height });
@@ -453,7 +792,7 @@ pub fn render_offscreen(
     let color_view = color_tex.create_view(&wgpu::TextureViewDescriptor::default());
     let depth_view = create_depth_view(&renderer.device, width, height);
 
-    let camera = Camera::new(scene, yaw_deg, pitch_deg);
+    let camera = Camera::from_options(scene, options);
     let uniforms = camera.uniforms(width, height);
 
     let unpadded_bytes_per_row = width * 4;
@@ -545,7 +884,7 @@ pub fn write_png(
     Ok(())
 }
 
-/// Open an interactive native window to inspect `scene`.
+/// Open an interactive native window to inspect `scene` in Orbit mode.
 pub fn run_window(
     scene: SceneData,
     width: u32,
@@ -554,12 +893,33 @@ pub fn run_window(
     pitch_deg: f32,
     max_frames: Option<u32>,
 ) -> Result<(), ViewerError> {
+    run_window_with_options(
+        scene,
+        width,
+        height,
+        &CameraOptions {
+            yaw_deg,
+            pitch_deg,
+            ..Default::default()
+        },
+        max_frames,
+    )
+}
+
+/// Open an interactive native window to inspect `scene` with the provided [`CameraOptions`].
+pub fn run_window_with_options(
+    scene: SceneData,
+    width: u32,
+    height: u32,
+    options: &CameraOptions,
+    max_frames: Option<u32>,
+) -> Result<(), ViewerError> {
     if width == 0 || height == 0 {
         return Err(ViewerError::InvalidDimensions { width, height });
     }
 
     let event_loop = EventLoop::new()?;
-    let mut app = ViewerApp::new(scene, width, height, yaw_deg, pitch_deg, max_frames);
+    let mut app = ViewerApp::new(scene, width, height, options, max_frames);
     event_loop.run_app(&mut app)?;
     if let Some(err) = app.fatal_error {
         return Err(err);
@@ -582,7 +942,9 @@ struct ViewerApp {
     camera: Camera,
     max_frames: Option<u32>,
     rendered_frames: u32,
-    dragging: bool,
+    left_mouse_down: bool,
+    right_mouse_down: bool,
+    held_keys: HashSet<KeyCode>,
     last_cursor: Option<(f64, f64)>,
     last_tick: Instant,
     state: Option<WindowState>,
@@ -594,11 +956,10 @@ impl ViewerApp {
         scene: SceneData,
         width: u32,
         height: u32,
-        yaw_deg: f32,
-        pitch_deg: f32,
+        options: &CameraOptions,
         max_frames: Option<u32>,
     ) -> Self {
-        let camera = Camera::new(&scene, yaw_deg, pitch_deg);
+        let camera = Camera::from_options(&scene, options);
         Self {
             scene,
             width,
@@ -606,11 +967,26 @@ impl ViewerApp {
             camera,
             max_frames,
             rendered_frames: 0,
-            dragging: false,
+            left_mouse_down: false,
+            right_mouse_down: false,
+            held_keys: HashSet::new(),
             last_cursor: None,
             last_tick: Instant::now(),
             state: None,
             fatal_error: None,
+        }
+    }
+
+    fn is_dragging(&self) -> bool {
+        match self.camera.mode() {
+            CameraMode::Orbit => self.left_mouse_down,
+            CameraMode::FreeFly => self.left_mouse_down || self.right_mouse_down,
+        }
+    }
+
+    fn request_redraw(&self) {
+        if let Some(state) = &self.state {
+            state.window.request_redraw();
         }
     }
 
@@ -683,10 +1059,16 @@ impl ViewerApp {
 
     fn render_frame(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
-        let dt = (now - self.last_tick).as_secs_f32().min(0.1);
+        let dt = now.duration_since(self.last_tick).as_secs_f32().min(0.1);
         self.last_tick = now;
-        if self.camera.turntable {
-            self.camera.yaw_deg = (self.camera.yaw_deg + dt * 45.0) % 360.0;
+        match self.camera.mode() {
+            CameraMode::Orbit if self.camera.turntable => {
+                self.camera.yaw_deg = (self.camera.yaw_deg + dt * 45.0) % 360.0;
+            }
+            CameraMode::FreeFly => {
+                self.camera.apply_free_fly_movement(&self.held_keys, dt);
+            }
+            _ => {}
         }
 
         let Some(state) = &mut self.state else {
@@ -739,7 +1121,11 @@ impl ViewerApp {
             event_loop.exit();
             return;
         }
-        if self.camera.turntable || self.max_frames.is_some() {
+        let keep_animating = match self.camera.mode() {
+            CameraMode::Orbit => self.camera.turntable,
+            CameraMode::FreeFly => has_free_fly_movement_key(&self.held_keys),
+        };
+        if keep_animating || self.max_frames.is_some() {
             state.window.request_redraw();
         }
     }
@@ -765,29 +1151,29 @@ impl ApplicationHandler for ViewerApp {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => self.resize(size),
             WindowEvent::RedrawRequested => self.render_frame(event_loop),
-            WindowEvent::MouseInput {
-                state,
-                button: MouseButton::Left,
-                ..
-            } => {
-                self.dragging = state == ElementState::Pressed;
-                if !self.dragging {
+            WindowEvent::Focused(false) => {
+                self.held_keys.clear();
+                self.left_mouse_down = false;
+                self.right_mouse_down = false;
+                self.last_cursor = None;
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                match button {
+                    MouseButton::Left => self.left_mouse_down = state == ElementState::Pressed,
+                    MouseButton::Right => self.right_mouse_down = state == ElementState::Pressed,
+                    _ => {}
+                }
+                if !self.is_dragging() {
                     self.last_cursor = None;
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
-                if self.dragging {
+                if self.is_dragging() {
                     if let Some((prev_x, prev_y)) = self.last_cursor {
                         let dx = (position.x - prev_x) as f32;
                         let dy = (position.y - prev_y) as f32;
-                        // In left-handed view space (+X is screen left at yaw=0),
-                        // increasing yaw orbits the camera left so dragging right spins the model right.
-                        self.camera.yaw_deg += dx * 0.4;
-                        self.camera.pitch_deg =
-                            (self.camera.pitch_deg + dy * 0.4).clamp(-89.0, 89.0);
-                        if let Some(state) = &self.state {
-                            state.window.request_redraw();
-                        }
+                        self.camera.apply_mouse_drag(dx, dy);
+                        self.request_redraw();
                     }
                     self.last_cursor = Some((position.x, position.y));
                 }
@@ -797,28 +1183,50 @@ impl ApplicationHandler for ViewerApp {
                     MouseScrollDelta::LineDelta(_, y) => y,
                     MouseScrollDelta::PixelDelta(pos) => (pos.y as f32) / 40.0,
                 };
-                self.camera.zoom = (self.camera.zoom * (1.0 - scroll * 0.1)).clamp(0.15, 8.0);
-                if let Some(state) = &self.state {
-                    state.window.request_redraw();
-                }
+                self.camera.apply_mouse_wheel(scroll);
+                self.request_redraw();
             }
-            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
-                match event.physical_key {
-                    PhysicalKey::Code(KeyCode::Escape) => event_loop.exit(),
-                    PhysicalKey::Code(KeyCode::KeyR) => {
-                        self.camera.reset();
-                        if let Some(state) = &self.state {
-                            state.window.request_redraw();
+            WindowEvent::KeyboardInput { event, .. } => {
+                let PhysicalKey::Code(code) = event.physical_key else {
+                    return;
+                };
+                match event.state {
+                    ElementState::Pressed => {
+                        let was_moving = has_free_fly_movement_key(&self.held_keys);
+                        self.held_keys.insert(code);
+                        match code {
+                            KeyCode::Escape => event_loop.exit(),
+                            KeyCode::KeyR if !event.repeat => {
+                                self.camera.reset();
+                                self.request_redraw();
+                            }
+                            KeyCode::Tab if !event.repeat => {
+                                self.camera.toggle_mode();
+                                self.last_tick = Instant::now();
+                                self.last_cursor = None;
+                                self.request_redraw();
+                            }
+                            KeyCode::Space
+                                if !event.repeat && self.camera.mode() == CameraMode::Orbit =>
+                            {
+                                self.camera.turntable = !self.camera.turntable;
+                                self.last_tick = Instant::now();
+                                self.request_redraw();
+                            }
+                            _ => {}
+                        }
+                        if self.camera.mode() == CameraMode::FreeFly
+                            && is_free_fly_movement_key(code)
+                        {
+                            if !was_moving {
+                                self.last_tick = Instant::now();
+                            }
+                            self.request_redraw();
                         }
                     }
-                    PhysicalKey::Code(KeyCode::Space) => {
-                        self.camera.turntable = !self.camera.turntable;
-                        self.last_tick = Instant::now();
-                        if let Some(state) = &self.state {
-                            state.window.request_redraw();
-                        }
+                    ElementState::Released => {
+                        self.held_keys.remove(&code);
                     }
-                    _ => {}
                 }
             }
             _ => {}
@@ -953,4 +1361,79 @@ fn upload_texture(
     }
 
     gpu_tex.create_view(&wgpu::TextureViewDescriptor::default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_scene() -> SceneData {
+        SceneData {
+            model_name: "Dummy".to_owned(),
+            batches: vec![],
+            textures: vec![],
+            bounds_min: [-2.0, -2.0, -2.0],
+            bounds_max: [2.0, 2.0, 2.0],
+            center: [0.0, 0.0, 0.0],
+            radius: 10.0,
+            missing_textures: vec![],
+        }
+    }
+
+    #[test]
+    fn free_fly_default_eye_targets_scene_center() {
+        let scene = dummy_scene();
+        let cam = Camera::from_options(
+            &scene,
+            &CameraOptions {
+                mode: CameraMode::FreeFly,
+                yaw_deg: DEFAULT_YAW_DEG,
+                pitch_deg: DEFAULT_PITCH_DEG,
+                eye: None,
+                move_speed: None,
+            },
+        );
+        let to_center = (Vec3::from_array(scene.center) - cam.eye()).normalize();
+        assert!((cam.forward() - to_center).length() < 1e-4);
+        assert!((cam.fly_speed() - 4.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn free_fly_mouse_look_wheel_and_reset() {
+        let scene = dummy_scene();
+        let mut cam = Camera::from_options(
+            &scene,
+            &CameraOptions {
+                mode: CameraMode::FreeFly,
+                yaw_deg: 0.0,
+                pitch_deg: 0.0,
+                eye: Some([0.0, 0.0, -10.0]),
+                move_speed: Some(8.0),
+            },
+        );
+        // Dragging mouse up (dy < 0) pitches view up (+Y).
+        cam.apply_mouse_drag(40.0, -20.0);
+        assert!((cam.yaw_deg() - 10.0).abs() < 1e-5);
+        assert!((cam.pitch_deg() - 5.0).abs() < 1e-5);
+        assert!(cam.forward().y > 0.0);
+
+        cam.apply_mouse_wheel(2.0);
+        assert!(cam.fly_speed() > 8.0);
+        for _ in 0..4 {
+            cam.apply_mouse_wheel(-100.0);
+        }
+        assert!((cam.fly_speed() - 0.5).abs() < 1e-5);
+
+        let mut keys = HashSet::new();
+        keys.insert(KeyCode::KeyS);
+        assert!(cam.apply_free_fly_movement(&keys, 1.0));
+        assert!(cam.eye().z < -10.0);
+
+        cam.reset();
+        assert_eq!(cam.mode(), CameraMode::FreeFly);
+        assert!((cam.eye() - Vec3::new(0.0, 0.0, -10.0)).length() < 1e-5);
+        assert!((cam.yaw_deg()).abs() < 1e-5);
+        assert!((cam.pitch_deg()).abs() < 1e-5);
+        assert!((cam.fly_speed() - 8.0).abs() < 1e-5);
+    }
 }

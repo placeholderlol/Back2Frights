@@ -1,4 +1,12 @@
-use back2frights_viewer::{SceneData, render_offscreen};
+use std::collections::{HashMap, HashSet};
+
+use back2frights_packfile::assets::{HunkFile, Model};
+use back2frights_viewer::{
+    Camera, CameraMode, CameraOptions, ModelInstance, SceneData, collect_textures,
+    render_offscreen, render_offscreen_with_options, write_png,
+};
+use glam::Vec3;
+use winit::keyboard::KeyCode;
 
 fn chunk(out: &mut Vec<u8>, tag: u32, payload: &[u8]) {
     out.extend((payload.len() as u32).to_le_bytes());
@@ -382,5 +390,295 @@ fn offscreen_renders_textured_synthetic_cube() {
         center_colors.len() > 4,
         "expected multiple shaded checkerboard colors in center, got {} distinct colors",
         center_colors.len()
+    );
+}
+
+fn assert_vec3_approx(actual: Vec3, expected: Vec3, label: &str) {
+    let diff = (actual - expected).length();
+    assert!(
+        diff < 1e-4,
+        "{label}: expected {expected:?}, got {actual:?} (diff={diff})"
+    );
+}
+
+#[test]
+fn free_fly_left_handed_basis_and_wasd_movement() {
+    let hunk = build_synthetic_cube_hunk();
+    let scene = SceneData::from_hunk_bytes(&hunk, &[], Some("SyntheticCube"))
+        .expect("load synthetic cube scene");
+
+    for (yaw_deg, pitch_deg) in [(0.0, 0.0), (35.0, 15.0), (-60.0, -25.0)] {
+        let cam = Camera::from_options(
+            &scene,
+            &CameraOptions {
+                mode: CameraMode::FreeFly,
+                yaw_deg,
+                pitch_deg,
+                eye: Some([1.0, 2.0, -5.0]),
+                move_speed: Some(10.0),
+            },
+        );
+        let view = cam.view_matrix();
+        let right = cam.right();
+        let forward = cam.forward();
+
+        assert_vec3_approx(
+            view.transform_vector3(right),
+            Vec3::new(1.0, 0.0, 0.0),
+            "view * right",
+        );
+        assert_vec3_approx(
+            view.transform_vector3(forward),
+            Vec3::new(0.0, 0.0, 1.0),
+            "view * forward",
+        );
+    }
+
+    let mut cam = Camera::from_options(
+        &scene,
+        &CameraOptions {
+            mode: CameraMode::FreeFly,
+            yaw_deg: 25.0,
+            pitch_deg: -10.0,
+            eye: Some([0.0, 1.0, -4.0]),
+            move_speed: Some(10.0),
+        },
+    );
+    let forward = cam.forward();
+    let right = cam.right();
+
+    let mut keys = HashSet::new();
+    keys.insert(KeyCode::KeyW);
+    assert!(cam.apply_free_fly_movement(&keys, 0.5));
+    assert_vec3_approx(
+        cam.eye(),
+        Vec3::new(0.0, 1.0, -4.0) + forward * 5.0,
+        "W forward movement",
+    );
+
+    keys.clear();
+    keys.insert(KeyCode::KeyD);
+    let after_w = cam.eye();
+    assert!(cam.apply_free_fly_movement(&keys, 0.5));
+    assert_vec3_approx(cam.eye(), after_w + right * 5.0, "D right movement");
+
+    keys.clear();
+    keys.insert(KeyCode::KeyE);
+    let after_d = cam.eye();
+    assert!(cam.apply_free_fly_movement(&keys, 0.5));
+    assert_vec3_approx(cam.eye(), after_d + Vec3::Y * 5.0, "E up movement");
+
+    keys.clear();
+    keys.insert(KeyCode::KeyW);
+    keys.insert(KeyCode::ShiftLeft);
+    let after_e = cam.eye();
+    assert!(cam.apply_free_fly_movement(&keys, 0.5));
+    assert_vec3_approx(
+        cam.eye(),
+        after_e + forward * 15.0,
+        "Shift+W boosted movement",
+    );
+
+    // Mode toggle Orbit <-> FreeFly should preserve view matrix cleanly.
+    let mut orbit = Camera::from_options(&scene, &CameraOptions::default());
+    let orbit_view = orbit.view_matrix();
+    orbit.toggle_mode();
+    assert_eq!(orbit.mode(), CameraMode::FreeFly);
+    let fly_view = orbit.view_matrix();
+    for col in 0..4 {
+        assert_vec3_approx(
+            fly_view.col(col).truncate(),
+            orbit_view.col(col).truncate(),
+            "Orbit -> FreeFly view continuity",
+        );
+    }
+    orbit.toggle_mode();
+    assert_eq!(orbit.mode(), CameraMode::Orbit);
+    let back_view = orbit.view_matrix();
+    for col in 0..4 {
+        assert_vec3_approx(
+            back_view.col(col).truncate(),
+            orbit_view.col(col).truncate(),
+            "FreeFly -> Orbit view continuity",
+        );
+    }
+}
+
+#[test]
+fn offscreen_renders_synthetic_cube_in_free_fly_mode() {
+    let hunk = build_synthetic_cube_hunk();
+    let scene = SceneData::from_hunk_bytes(&hunk, &[], Some("SyntheticCube"))
+        .expect("load synthetic cube scene");
+
+    let width = 128;
+    let height = 128;
+    let rgba = render_offscreen_with_options(
+        &scene,
+        width,
+        height,
+        &CameraOptions {
+            mode: CameraMode::FreeFly,
+            yaw_deg: 0.0,
+            pitch_deg: 0.0,
+            eye: Some([0.0, 0.0, -6.0]),
+            move_speed: None,
+        },
+    )
+    .expect("offscreen render free-fly");
+    assert_eq!(rgba.len(), (width * height * 4) as usize);
+
+    let bg = pixel_at(&rgba, width, 0, 0);
+    let mut center_colors = HashSet::new();
+    for y in 48..80 {
+        for x in 48..80 {
+            let px = pixel_at(&rgba, width, x, y);
+            if px != bg {
+                center_colors.insert(px);
+            }
+        }
+    }
+    assert!(
+        center_colors.len() > 2,
+        "expected shaded cube colors in center when looking along +Z, got {}",
+        center_colors.len()
+    );
+
+    // Looking along -Z away from the cube should yield only the background clear color.
+    let away = render_offscreen_with_options(
+        &scene,
+        width,
+        height,
+        &CameraOptions {
+            mode: CameraMode::FreeFly,
+            yaw_deg: 180.0,
+            pitch_deg: 0.0,
+            eye: Some([0.0, 0.0, -6.0]),
+            move_speed: None,
+        },
+    )
+    .expect("offscreen render free-fly looking away");
+    assert_eq!(pixel_at(&away, width, width / 2, height / 2), bg);
+}
+
+#[test]
+fn from_model_instances_transforms_mirrors_and_merges_batches() {
+    let hunk_bytes = build_synthetic_cube_hunk();
+    let mut textures = Vec::new();
+    let mut texture_map = HashMap::new();
+    collect_textures(&hunk_bytes, &mut textures, &mut texture_map).expect("collect textures");
+
+    let hunk = HunkFile::parse(&hunk_bytes).expect("parse hunk");
+    let model_res = hunk
+        .resources()
+        .map(|r| r.expect("resource"))
+        .find(|r| r.class == b"RenderModelTemplate")
+        .expect("model resource");
+    let model = Model::parse(&model_res).expect("parse model");
+
+    // Instance 0: translated to +X=4.0 and rotated 45 deg around Y (det = +1).
+    let angle = std::f32::consts::FRAC_PI_4;
+    let (s, c) = angle.sin_cos();
+    let right_xform = [
+        c, 0.0, -s, 0.0, //
+        0.0, 1.0, 0.0, 0.0, //
+        s, 0.0, c, 0.0, //
+        4.0, 0.0, 0.0, 1.0, //
+    ];
+
+    // Instance 1: translated to -X=4.0 and mirrored across X (det = -1).
+    let mirrored_xform = [
+        -1.0, 0.0, 0.0, 0.0, //
+        0.0, 1.0, 0.0, 0.0, //
+        0.0, 0.0, 1.0, 0.0, //
+        -4.0, 0.0, 0.0, 1.0, //
+    ];
+
+    let mut missing = HashSet::new();
+    let scene = SceneData::from_model_instances(
+        "TwoCubes".to_owned(),
+        &[
+            ModelInstance {
+                model: &model,
+                world_transform: right_xform,
+            },
+            ModelInstance {
+                model: &model,
+                world_transform: mirrored_xform,
+            },
+        ],
+        textures,
+        &texture_map,
+        &mut missing,
+    )
+    .expect("build multi-instance scene");
+
+    assert!(missing.is_empty());
+    // Both instances share the same texture and diffuse color -> merged into 1 batch.
+    assert_eq!(scene.batches.len(), 1);
+    let batch = &scene.batches[0];
+    assert_eq!(batch.vertices.len(), 72);
+    assert_eq!(batch.indices.len(), 72);
+    // Non-mirrored instance keeps (0, 1, 2) winding; mirrored instance swaps (i0, i2, i1).
+    assert_eq!(&batch.indices[0..3], &[0, 1, 2]);
+    assert_eq!(&batch.indices[36..39], &[36, 38, 37]);
+    assert!(scene.bounds_min[0] < -4.5);
+    assert!(scene.bounds_max[0] > 4.5);
+
+    let width = 256;
+    let height = 128;
+    let rgba = render_offscreen_with_options(
+        &scene,
+        width,
+        height,
+        &CameraOptions {
+            mode: CameraMode::FreeFly,
+            yaw_deg: 0.0,
+            pitch_deg: 0.0,
+            eye: Some([0.0, 0.0, -14.0]),
+            move_speed: None,
+        },
+    )
+    .expect("offscreen render two instances");
+
+    let png_path = std::env::temp_dir().join("b2f_viewer_multi_instance_test.png");
+    write_png(&png_path, width, height, &rgba).expect("write test png");
+    let png_bytes = std::fs::read(&png_path).expect("read test png");
+    assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+    let _ = std::fs::remove_file(&png_path);
+
+    let bg = pixel_at(&rgba, width, 0, 0);
+    // Gap at X=0 (screen center) should remain clear color.
+    assert_eq!(pixel_at(&rgba, width, width / 2, height / 2), bg);
+
+    // Mirrored instance sits at -X (left half of screen in LH view).
+    let mut left_colors = HashSet::new();
+    for y in 40..88 {
+        for x in 36..84 {
+            let px = pixel_at(&rgba, width, x, y);
+            if px != bg {
+                left_colors.insert(px);
+            }
+        }
+    }
+    assert!(
+        left_colors.len() > 2,
+        "expected mirrored cube on left half of screen, got {} colors",
+        left_colors.len()
+    );
+
+    // Rotated + translated instance sits at +X (right half of screen in LH view).
+    let mut right_colors = HashSet::new();
+    for y in 40..88 {
+        for x in 172..220 {
+            let px = pixel_at(&rgba, width, x, y);
+            if px != bg {
+                right_colors.insert(px);
+            }
+        }
+    }
+    assert!(
+        right_colors.len() > 2,
+        "expected rotated cube on right half of screen, got {} colors",
+        right_colors.len()
     );
 }
