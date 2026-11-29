@@ -4,6 +4,16 @@ This class uses descriptor chunk `0x101050` or `0x102050` in the
 reference [PC hunk containers](pc-hunk.md). The offset fields below are
 little-endian and relative to the start of the descriptor payload.
 
+## Coordinate convention
+
+Model geometry, node matrices, and inverse-bind matrices follow Direct3D 9's
+left-handed coordinate convention: `+Y` is up, `+Z` is forward, and `+X`
+follows the left-hand rule (`+Y x +Z = +X`, to the model's right when facing
+`+Z`, so viewing the front from `+Z` places `+X` on the left side of the
+screen). Renderers must use left-handed view and projection transforms
+(`look_at_lh` / `perspective_lh`) rather than right-handed transforms, which
+otherwise mirror asymmetric textures such as Scooby-Doo's `"SD"` collar tag.
+
 ## Descriptor header summary
 
 | Descriptor offset | Type | Meaning |

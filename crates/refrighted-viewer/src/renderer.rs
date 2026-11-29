@@ -95,8 +95,9 @@ impl Camera {
             .max(self.radius * 0.01)
             .max(0.001);
         let far = distance + self.radius * 4.0 + 10.0;
-        let view = Mat4::look_at_rh(eye, self.center, Vec3::Y);
-        let proj = Mat4::perspective_rh(FOV_DEG.to_radians(), aspect, near, far);
+        // D3D9 assets use a left-handed coordinate system (+Y up, +Z forward).
+        let view = Mat4::look_at_lh(eye, self.center, Vec3::Y);
+        let proj = Mat4::perspective_lh(FOV_DEG.to_radians(), aspect, near, far);
         let view_proj = proj * view;
         FrameUniforms {
             view_proj: view_proj.to_cols_array_2d(),
@@ -779,7 +780,9 @@ impl ApplicationHandler for ViewerApp {
                     if let Some((prev_x, prev_y)) = self.last_cursor {
                         let dx = (position.x - prev_x) as f32;
                         let dy = (position.y - prev_y) as f32;
-                        self.camera.yaw_deg -= dx * 0.4;
+                        // In left-handed view space (+X is screen left at yaw=0),
+                        // increasing yaw orbits the camera left so dragging right spins the model right.
+                        self.camera.yaw_deg += dx * 0.4;
                         self.camera.pitch_deg =
                             (self.camera.pitch_deg + dy * 0.4).clamp(-89.0, 89.0);
                         if let Some(state) = &self.state {
