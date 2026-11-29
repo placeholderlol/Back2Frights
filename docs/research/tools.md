@@ -1,33 +1,38 @@
 # Local analysis tools · 2026-11-29
 
-REA's live MCP server and the local CLI both reported version 6.10.1. The server reported 274 MCP tools. Its read-only capability query, `binary_session(refresh_candidates=true)`, reported no active target and an available artifact-graph provider for package inventory. The catalog also exposes static PE inspection, including imports and resources. Those PE operations were not exercised in this stage.
+The source inventory uses Info-ZIP for Deflate64, Python for directory metadata and hashes, libmagic for file identification, and GNU objdump for executable architecture. See the [source inventory](README.md).
 
-| Native analysis candidate | Status reported by this REA server |
+## Ghidra provider on Void Linux
+
+Use **REA 6.9.0**, XBPS **Ghidra 12.1.4**, and **OpenJDK 21**. Provider-scoped doctor checks passed with the x86-64 Ghidra native decompiler and OpenJDK 21.0.13.1. REA 6.10.1 rejects Ghidra 12.1.4 because its bridge uses the Ghidra 12.2 prototype API. Switching JDKs cannot resolve that API mismatch.
+
+The compatible REA release is installed under `~/.local/share/refrighted/rea-6.9.0`. The local `~/.codex/config.toml` registration launches its `node_modules/rea-agents/scripts/rea.mjs mcp` with these settings:
+
+| Variable | Value |
 |---|---|
-| Ghidra | Unconfigured. The provider requests GHIDRA_INSTALL_DIR pointing to a supported Ghidra 12.x installation (at least 12.2). |
-| Hopper | Configured launcher path missing or non-executable |
-| IDA | Adapter registration unconfigured |
-| Kuna | Command unconfigured |
+| `GHIDRA_INSTALL_DIR` | `/usr/libexec/ghidra` |
+| `JAVA_HOME` | `/usr/lib/jvm/openjdk21` |
+| `REA_GHIDRA_CHECKPOINT_DIR` | `/home/tom-void/.local/share/refrighted/ghidra-checkpoints` |
 
-These observations apply to this connection. Recheck the provider status when a task needs deep native analysis. The inventory used Info-ZIP for Deflate64 decompression, Python for directory metadata and hashes, and libmagic for file identification. GNU objdump independently identified the executable architecture. No decompiler or running game was required.
+The installed headless launcher is `/usr/libexec/ghidra/support/analyzeHeadless`. A backup of the previous Codex registration is in `~/.local/share/refrighted/codex-config-before-ghidra.toml`. A running MCP connection picks up these settings on restart.
 
-## Ghidra configuration investigation
+To check the provider from a shell, invoke the pinned CLI explicitly:
 
-A fresh `binary_session(refresh_candidates=true)` reported `ghidra: unavailable / not_configured`. The provider-scoped CLI check below returned `missing_analysis_engine`. A search of the user's home, `/opt`, and `/usr/lib/jvm` found neither a Ghidra launcher nor a public Ghidra release ZIP. On this x86-64 Void Linux host, `ps --version` reported procps-ng 4.0.6. Doctor lists the unrecognized Void distribution as an informational host issue separate from the scoped Ghidra failure. An end-to-end launch on this host remains unverified.
+```sh
+GHIDRA_INSTALL_DIR=/usr/libexec/ghidra \
+JAVA_HOME=/usr/lib/jvm/openjdk21 \
+REA_GHIDRA_CHECKPOINT_DIR="$HOME/.local/share/refrighted/ghidra-checkpoints" \
+"$HOME/.local/share/refrighted/rea-6.9.0/node_modules/.bin/rea" doctor --provider ghidra --json
+```
 
-REA 6.10.1 accepts Ghidra 12.x starting at 12.2. For 12.2, use the official release ZIP and verify its digest against the release page before extraction. The Linux x86-64 provider requires the headless launcher and matching native decompiler from that distribution. Ghidra 12.2 declares Java 25 as its minimum. REA checks the host architecture, 64-bit JVM and compiler. [Ghidra release and checksum](https://github.com/NationalSecurityAgency/ghidra/releases/tag/Ghidra_12.2_build) · [Ghidra Java requirements](https://raw.githubusercontent.com/NationalSecurityAgency/ghidra/Ghidra_12.2_build/Ghidra/application.properties) · [REA installation guide](https://github.com/morluto/rea/blob/4dafa3a58e0b7d023798bc669142be0b3f259b43/docs/getting-started/installation.md#ghidra)
+### Reopen the saved program
 
-The current shell and local Codex REA registration select `/usr/lib/jvm/default-jre` (Java 11.0.25), and `javac` is missing on the shell PATH. There is a candidate under `~/.local/share/horizon-launcher/minecraft/runtime/java-runtime-epsilon/linux/java-runtime-epsilon`. Its `bin/java -version` reports a 64-bit Java 25.0.1 VM and its `bin/javac -version` reports 25.0.1. That launcher-managed runtime can change independently. Compatibility of its module set with a live Ghidra session still needs testing.
+Open `/home/tom-void/.local/share/refrighted/input/Scooby.exe` with `open_binary` and `provider_id: "ghidra"`, then use a native query to start the engine. The input matches the `Scooby.exe` SHA-256 in the [PC manifest](pc-files.tsv). REA automatically restores the compatible packed Ghidra Program from the private checkpoint directory. Use `close_binary` when finished. The input, packed Program and verification evidence are stored outside the checkout.
 
-### Verify a future installation
+### Smoke test against the PC executable
 
-1. Extract the verified release into a user-owned directory outside the project. Set the two paths below to that release root and a matching full JDK. Run the scoped check and inspect `scope_checks` for a successful Ghidra result.
+- `list_procedures` enumerated 9,154 procedure records. This is Ghidra's recovered inventory, with discovery coverage unknown. Evidence `ev_1e5b4eb14f6de1809f889c181269d2643b4217342afd6725196ca39c24490dc0`.
+- `procedure_pseudo_code` returned a C-like body for the PE entry point at `0x55eb48`. GNU objdump independently identified the entry point. Evidence `ev_d5c9c87d38120b1fa9d892ab06e6001563b11cbbff7dfbd881615eb1370a02bb`.
+- `xrefs` at `0x56d1ea` returned an incoming reference from `0x55eb48`, where GNU objdump showed a direct call to that address. Evidence `ev_7d21ff2951f85effafdbadb6e9758a7aff4e2d31c6cd06b2f9e0e5f7a9f99425`.
 
-   ```sh
-   export GHIDRA_INSTALL_DIR=/absolute/path/to/ghidra_12.2_PUBLIC
-   export JAVA_HOME=/absolute/path/to/jdk-25
-   rea doctor --provider ghidra --json
-   ```
-
-2. Give the existing REA MCP registration the same two absolute paths in its server environment. On this machine Codex already has an `[mcp_servers.rea.env]` table in `~/.codex/config.toml` with an explicit `JAVA_HOME` override. Update that value and add `GHIDRA_INSTALL_DIR` there when configuring the provider. Apply the same environment to any other client that launches its own REA server. These settings belong to the local machine.
-3. Restart the client/server process and call `binary_session(refresh_candidates=true)` to check that the live server sees the Ghidra candidate as available. For an end-to-end smoke test, open a small independently compiled test binary with `open_binary(provider_id="ghidra", path=...)`, confirm the Ghidra binding and recovered functions, and close the session with `close_binary`. Record the tested Ghidra and JDK versions when this succeeds.
+A fresh MCP process launched with the saved Codex registration restored the packed Program and enumerated the same 9,154 records without rerunning auto-analysis. Both sessions closed normally. Evidence `ev_9b4d15568e5a6a343f7800e3d294e97d2a05843220eeb6c74be62356524fbbee`. The local evidence bundles are `verify-initial-evidence.json` and `verify-restore-evidence.json` under `~/.local/share/refrighted/`.
