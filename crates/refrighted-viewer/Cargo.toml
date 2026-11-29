@@ -1,0 +1,17 @@
+[package]
+name = "refrighted-viewer"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "Native wgpu 3D textured model renderer for ReFrighted PC packfile assets"
+
+[dependencies]
+refrighted-packfile = { path = "../.." }
+wgpu = "24"
+winit = "0.30"
+glam = "0.29"
+bytemuck = { version = "1", features = ["derive"] }
+png = "0.17"
+pollster = "0.4"
+clap = { version = "4", features = ["derive"] }
+thiserror = "2"
