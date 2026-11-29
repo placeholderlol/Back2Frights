@@ -3,6 +3,7 @@
 mod files;
 mod graphics;
 mod hunk;
+mod model;
 
 pub use files::{Directive, Manifest, ManifestError};
 pub use graphics::{
@@ -10,6 +11,10 @@ pub use graphics::{
     TextureFormat, VertexElement,
 };
 pub use hunk::{Chunk, HunkError, HunkFile, Resource, Resources};
+pub use model::{
+    Attachment, DecodedVertex, DrawBatch, DrawRecord, Material, MaterialParam, MaterialParamValue,
+    Model, PrimitiveType, SkinData,
+};
 
 fn u16_le(bytes: &[u8]) -> u16 {
     u16::from_le_bytes(bytes[..2].try_into().expect("two-byte field"))
