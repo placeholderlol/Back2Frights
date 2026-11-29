@@ -8,7 +8,8 @@ These instructions apply throughout this repository and are shared by Codex and 
 - Read [README.md](README.md), [ARCHITECTURE.md](ARCHITECTURE.md), [ROADMAP.md](ROADMAP.md), and [PROGRESS.md](PROGRESS.md). Check the relevant [research notes](docs/research/), [format notes](docs/formats/), and [decisions](docs/decisions/) before revisiting a question.
 - Use a separate branch and worktree for each concurrent task. Check existing assignments and paths before editing shared files. Keep another contributor's branch and worktree intact.
 - Follow the user's current scope. Work in small steps with a verifiable outcome for each step. Add systems as a milestone and the available evidence require them.
-- When the user asks to build something, ask focused questions about what they want first. After they answer, delegate implementation to `gpt-6.2-sol` with `high` reasoning effort or the most capable available subagent. Pass along the answers and relevant project context. Review and verify the work before handing it back.
+- Make reasonable technical and architectural decisions autonomously when the user's goal is clear; ask focused questions only when genuinely blocked on product direction, missing inputs, or consequential ambiguity.
+- Keep platform- and agent-specific orchestration instructions (model selection, subagent topology, reasoning effort, and tool routing) in each platform's own instruction file (such as [GEMINI.md](GEMINI.md) for Google Antigravity) rather than prescribing one agent's workflow in `AGENTS.md`.
 
 ## While researching and implementing
 
