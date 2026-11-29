@@ -1,4 +1,4 @@
-//! Native `wgpu` 3D textured model renderer for ReFrighted PC packfile assets.
+//! Native `wgpu` 3D textured model renderer for Back2Frights PC packfile assets.
 
 #![forbid(unsafe_code)]
 
@@ -7,7 +7,7 @@ pub mod scene;
 
 use std::io;
 
-use refrighted_packfile::assets::{GraphicsError, HunkError};
+use back2frights_packfile::assets::{GraphicsError, HunkError};
 use thiserror::Error;
 
 pub use renderer::{
@@ -23,7 +23,7 @@ pub use scene::{
 #[derive(Debug, Error)]
 pub enum ViewerError {
     #[error("packfile error: {0}")]
-    Packfile(#[from] refrighted_packfile::Error),
+    Packfile(#[from] back2frights_packfile::Error),
 
     #[error("hunk error: {0}")]
     Hunk(#[from] HunkError),

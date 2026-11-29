@@ -6,8 +6,8 @@ use std::{
     process::{Command, Output},
 };
 
+use back2frights_packfile::{Error, Packfile};
 use flate2::{Compression, write::ZlibEncoder};
-use refrighted_packfile::{Error, Packfile};
 
 const HEADER_SIZE: usize = 8;
 const RECORD_SIZE: usize = 12;

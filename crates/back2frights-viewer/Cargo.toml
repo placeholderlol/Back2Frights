@@ -1,12 +1,12 @@
 [package]
-name = "refrighted-viewer"
+name = "back2frights-viewer"
 version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
-description = "Native wgpu 3D textured model renderer for ReFrighted PC packfile assets"
+description = "Native wgpu 3D textured model renderer for Back2Frights PC packfile assets"
 
 [dependencies]
-refrighted-packfile = { path = "../.." }
+back2frights-packfile = { path = "../.." }
 wgpu = "24"
 winit = "0.30"
 glam = "0.29"

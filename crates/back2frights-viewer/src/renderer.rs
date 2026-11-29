@@ -425,7 +425,7 @@ pub fn render_offscreen(
     let (_instance, adapter) = create_instance_and_adapter(None)?;
     let (device, queue) = pollster::block_on(adapter.request_device(
         &wgpu::DeviceDescriptor {
-            label: Some("refrighted-viewer-offscreen"),
+            label: Some("back2frights-viewer-offscreen"),
             required_features: wgpu::Features::empty(),
             required_limits: wgpu::Limits::default(),
             memory_hints: wgpu::MemoryHints::default(),
@@ -616,7 +616,7 @@ impl ViewerApp {
 
     fn init_window(&mut self, event_loop: &ActiveEventLoop) -> Result<(), ViewerError> {
         let attrs = Window::default_attributes()
-            .with_title(format!("ReFrighted Viewer — {}", self.scene.model_name))
+            .with_title(format!("Back2Frights Viewer — {}", self.scene.model_name))
             .with_inner_size(PhysicalSize::new(self.width, self.height));
         let window = Arc::new(event_loop.create_window(attrs)?);
 
@@ -624,7 +624,7 @@ impl ViewerApp {
 
         let (device, queue) = pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
-                label: Some("refrighted-viewer-window"),
+                label: Some("back2frights-viewer-window"),
                 required_features: wgpu::Features::empty(),
                 required_limits: wgpu::Limits::default(),
                 memory_hints: wgpu::MemoryHints::default(),

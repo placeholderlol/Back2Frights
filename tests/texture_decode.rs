@@ -1,4 +1,4 @@
-use refrighted_packfile::assets::{HunkFile, MipLevel, Texture2d, TextureFormat};
+use back2frights_packfile::assets::{HunkFile, MipLevel, Texture2d, TextureFormat};
 
 fn chunk(out: &mut Vec<u8>, tag: u32, payload: &[u8]) {
     out.extend((payload.len() as u32).to_le_bytes());

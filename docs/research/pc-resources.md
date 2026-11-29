@@ -1,10 +1,10 @@
 # PC resource lookup, inventory and native handlers · 2026-11-29
 
-This note records executable evidence and whole-archive measurements for the fingerprinted PC `Packfile.dat` (`1c368444377349c2c9b4214cf6b771ec333d963d730c8bbbabf61c48aa4cc38c`) and `Scooby.exe` (`a6bfd3adbe6bf6cac124f5c1d5b858592849d0090afd973abd05ae48075a56d6`). See [tools.md](tools.md) for the Ghidra/REA setup and checkpoint configuration. The external evidence bundles and audit tables live outside the repository under `~/.local/share/refrighted/asset-phase/rea-asset-evidence.json`, `~/.local/share/refrighted/asset-phase/rea-asset-restore.json`, and `~/.local/share/refrighted/asset-phase/audit.tsv`.
+This note records executable evidence and whole-archive measurements for the fingerprinted PC `Packfile.dat` (`1c368444377349c2c9b4214cf6b771ec333d963d730c8bbbabf61c48aa4cc38c`) and `Scooby.exe` (`a6bfd3adbe6bf6cac124f5c1d5b858592849d0090afd973abd05ae48075a56d6`). See [tools.md](tools.md) for the Ghidra/REA setup and checkpoint configuration. The external evidence bundles and audit tables live outside the repository under `~/.local/share/back2frights/asset-phase/rea-asset-evidence.json`, `~/.local/share/back2frights/asset-phase/rea-asset-restore.json`, and `~/.local/share/back2frights/asset-phase/audit.tsv`.
 
 ## Named archive entries
 
-Static analysis of `Scooby.exe` in Ghidra (recorded in `~/.local/share/refrighted/asset-phase/rea-asset-evidence.json` and `~/.local/share/refrighted/asset-phase/rea-asset-restore.json`) established how the PC archive driver mounts prefixes, normalizes paths, hashes lookups, and reads packfile payloads:
+Static analysis of `Scooby.exe` in Ghidra (recorded in `~/.local/share/back2frights/asset-phase/rea-asset-evidence.json` and `~/.local/share/back2frights/asset-phase/rea-asset-restore.json`) established how the PC archive driver mounts prefixes, normalizes paths, hashes lookups, and reads packfile payloads. Because the preserved Ghidra Program checkpoint was saved prior to the Back2Frights rename, its annotated procedure symbols retain their original `ReFrighted_*` names alongside the verified virtual addresses below:
 
 - **`0x42d568` (`ReFrighted_MountPcResourceDrivers`)** (`ev_1d98b799018d3ddf86b2b94cde8ed5b9c0416050594a79f7f7bc2ceba7e81692`, decompiled at `0x42d5c5` in `ev_17dc3ee376f6dfdd3f9151db685b290cbb275af6892a71e20d6e6b378f6da8c2`): opens `"packfiledir|PACKFILE.DAT"` via `0x50f185`, wraps it with the `!ZLS` decompression driver (`0x50e8b7`), and mounts virtual prefixes including `"globals|"` (`"./pc/globals"`), `"hunkfiles|"` (`"./pc/hunkfiles"`), `"movies|"` (`"./pc/movies"`), `"sound|"` (`"./pc/sound"`), `"thumbnails|"` (`"./pc/level_thumbnails"`), `"screenshots|"` (`"./pc/screenshots"`), `"logs|"` (`"./../logs"`), and `"romassets|"`.
 - **`0x50e9ea` (`ReFrighted_JoinPackfilePath`)** (`ev_ccdb0d376544e66f64bfb2537903745ca139da395c3b7b822dbaaec12df5fe01`, decompiled at `0x50ea00` in `ev_e783953cde0d63704e46271eb5eeeac060396e0366154d89cf20fe98b6cb32f1`): strips leading `./` or `.\` prefixes from the mount base, inserts a `/` separator if needed, appends the leaf path, and maps every `\` to `/`.
@@ -24,7 +24,7 @@ Applying `ReFrighted_HashFoldedString` (`packfile_name_hash` in `src/lib.rs`) to
 
 ## Asset inventory
 
-Running `cargo run --example audit_assets` against the fingerprinted PC `Packfile.dat` accounts for all 1,603 directory entries with zero unknown entries, matching `~/.local/share/refrighted/asset-phase/audit.tsv`:
+Running `cargo run --example audit_assets` against the fingerprinted PC `Packfile.dat` accounts for all 1,603 directory entries with zero unknown entries, matching `~/.local/share/back2frights/asset-phase/audit.tsv`:
 
 | Container type | Count | Identification rule |
 |---|---:|---|
@@ -73,7 +73,7 @@ Graphics sub-inventories validated by `Texture2d`, `MeshBuffers`, and `Animation
 
 ### Verified native handler observations
 
-All native handler evidence below comes from Ghidra analysis of `Scooby.exe` recorded in `~/.local/share/refrighted/asset-phase/rea-asset-evidence.json` (using the local setup documented in [tools.md](tools.md)):
+All native handler evidence below comes from Ghidra analysis of `Scooby.exe` recorded in `~/.local/share/back2frights/asset-phase/rea-asset-evidence.json` (using the local setup documented in [tools.md](tools.md); symbol names `ReFrighted_*` reflect the preserved pre-rename Ghidra checkpoint):
 
 | Address | Annotated name / role | Verified behavior and evidence |
 |---|---|---|

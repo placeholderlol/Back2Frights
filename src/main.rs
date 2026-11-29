@@ -5,8 +5,8 @@ use std::{
     process::ExitCode,
 };
 
+use back2frights_packfile::{Entry, Packfile};
 use clap::{Args, Parser, Subcommand};
-use refrighted_packfile::{Entry, Packfile};
 
 #[derive(Parser)]
 #[command(about = "Read entries from a PC Packfile.dat archive")]
@@ -56,7 +56,7 @@ impl Selector {
     fn resolve<R: Read + Seek>(
         &self,
         archive: &Packfile<R>,
-    ) -> Result<Entry, refrighted_packfile::Error> {
+    ) -> Result<Entry, back2frights_packfile::Error> {
         if let Some(index) = self.index {
             archive.entry(index).copied()
         } else {

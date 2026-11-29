@@ -1,6 +1,6 @@
-# ReFrighted
+# Back2Frights
 
-ReFrighted is an independent open-source compatibility engine project for the PC release of *Scooby-Doo! First Frights*. Players will supply their own copy of the original game. The project will distribute its independently authored work and keep original game files, artwork, and code outside the repository and releases.
+Back2Frights is an independent open-source compatibility engine project for the PC release of *Scooby-Doo! First Frights*. Players will supply their own copy of the original game. The project will distribute its independently authored work and keep original game files, artwork, and code outside the repository and releases.
 
 The first implemented component is a Rust library and command-line reader for the original PC packfile. To enumerate entries from a local install:
 
@@ -21,4 +21,4 @@ Use the [architecture notes](ARCHITECTURE.md) for technical direction, the [road
 
 ## License
 
-ReFrighted's independently authored work is licensed under the GNU General Public License, version 3 or any later version (`GPL-3.0-or-later`). See [LICENSE](LICENSE) for the full version 3 text.
+Back2Frights's independently authored work is licensed under the GNU General Public License, version 3 or any later version (`GPL-3.0-or-later`). See [LICENSE](LICENSE) for the full version 3 text.

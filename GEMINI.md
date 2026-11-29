@@ -17,7 +17,7 @@ Read and follow [AGENTS.md](AGENTS.md) for all shared repository rules, includin
 
 ## Reverse Engineering & Persistent REA/Ghidra Coordination
 
-- Check [docs/research/](docs/research/), [docs/formats/](docs/formats/), and external local state (`~/.local/share/refrighted/`, including saved evidence bundles, disassembly, and Ghidra checkpoints) before running fresh static analysis.
+- Check [docs/research/](docs/research/), [docs/formats/](docs/formats/), and external local state (`~/.local/share/back2frights/`, including saved evidence bundles, disassembly, and Ghidra checkpoints) before running fresh static analysis.
 - Consult [tools.md](docs/research/tools.md) for the Void Linux Ghidra 12.1.4 + pinned REA 6.9.0 setup if the active REA MCP version rejects the local Ghidra line.
 - Serialize access to `REA_GHIDRA_CHECKPOINT_DIR` across agents and always close binary sessions cleanly (`close_binary`) when finished.
 

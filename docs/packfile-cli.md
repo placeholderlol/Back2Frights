@@ -33,7 +33,7 @@ Listing and inspection validate the directory ranges and entry wrappers. Reading
 ```rust
 use std::path::Path;
 
-use refrighted_packfile::{Error, Packfile};
+use back2frights_packfile::{Error, Packfile};
 
 fn load_asset(path: &Path, name_hash: u32) -> Result<Vec<u8>, Error> {
     let mut archive = Packfile::open(path)?;

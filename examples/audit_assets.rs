@@ -1,6 +1,6 @@
 use std::{collections::BTreeMap, error::Error, io};
 
-use refrighted_packfile::{
+use back2frights_packfile::{
     Packfile,
     assets::{AnimationClips, HunkFile, Manifest, MeshBuffers, Model, Texture2d},
 };

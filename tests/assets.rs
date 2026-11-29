@@ -1,4 +1,4 @@
-use refrighted_packfile::{
+use back2frights_packfile::{
     assets::{
         Directive, GraphicsError, HunkError, HunkFile, Manifest, MeshBuffers, Texture2d,
         TextureFormat,
@@ -241,7 +241,7 @@ fn mesh_rejects_missing_index_chunk_and_out_of_range_table() {
 
 #[test]
 fn animation_directory_reads_fixed_records_and_validates_the_range() {
-    use refrighted_packfile::assets::AnimationClips;
+    use back2frights_packfile::assets::AnimationClips;
     let mut model = [0; 76 + 56];
     model[0x10] = 1;
     model[0x48] = 76;

@@ -1,4 +1,4 @@
-use refrighted_packfile::assets::{
+use back2frights_packfile::assets::{
     GraphicsError, HunkFile, MaterialParamValue, Model, PrimitiveType,
 };
 

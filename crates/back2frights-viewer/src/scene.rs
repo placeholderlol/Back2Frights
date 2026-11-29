@@ -3,12 +3,12 @@ use std::{
     path::Path,
 };
 
-use bytemuck::{Pod, Zeroable};
-use refrighted_packfile::{
+use back2frights_packfile::{
     Packfile,
     assets::{HunkFile, Model, Texture2d, TextureFormat},
     packfile_name_hash,
 };
+use bytemuck::{Pod, Zeroable};
 
 use crate::ViewerError;
 

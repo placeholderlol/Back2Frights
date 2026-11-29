@@ -1,4 +1,4 @@
-use refrighted_viewer::{SceneData, render_offscreen};
+use back2frights_viewer::{SceneData, render_offscreen};
 
 fn chunk(out: &mut Vec<u8>, tag: u32, payload: &[u8]) {
     out.extend((payload.len() as u32).to_le_bytes());

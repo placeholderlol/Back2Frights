@@ -1,13 +1,13 @@
 # Textured 3D Model Viewer
 
-`refrighted-viewer` is a native Rust `wgpu` (Vulkan-first, falling back to `Backends::PRIMARY`) 3D textured model renderer for PC `Packfile.dat` archives.
+`back2frights-viewer` is a native Rust `wgpu` (Vulkan-first, falling back to `Backends::PRIMARY`) 3D textured model renderer for PC `Packfile.dat` archives.
 
 ## Building
 
 Run from the workspace root:
 
 ```sh
-cargo build --locked -p refrighted-viewer
+cargo build --locked -p back2frights-viewer
 ```
 
 ## Listing models and textures
@@ -15,7 +15,7 @@ cargo build --locked -p refrighted-viewer
 Inspect all `RenderModelTemplate` and `RenderTextureSet` resources inside a `.hnk` entry (selected either by zero-based `--entry` index or by `--hunk` stem resolved as `pc/hunkfiles/<stem>.hnk`):
 
 ```sh
-cargo run --locked -p refrighted-viewer -- \
+cargo run --locked -p back2frights-viewer -- \
   --packfile /path/to/pc/Packfile.dat \
   --hunk ScoobyClassic \
   --list-models
@@ -28,7 +28,7 @@ Use `--extra-entry <INDEX>` or `--extra-hunk <STEM>` (repeatable) to include add
 Render a model offscreen (`Rgba8UnormSrgb` color + `Depth32Float` depth) and write an RGBA8 PNG:
 
 ```sh
-cargo run --locked -p refrighted-viewer -- \
+cargo run --locked -p back2frights-viewer -- \
   --packfile /path/to/pc/Packfile.dat \
   --hunk ScoobyClassic \
   --model CharacterScooby \
@@ -45,7 +45,7 @@ cargo run --locked -p refrighted-viewer -- \
 Omit `--screenshot` to open a native `winit` window on Linux (X11/Wayland) backed by `wgpu`:
 
 ```sh
-cargo run --locked -p refrighted-viewer -- \
+cargo run --locked -p back2frights-viewer -- \
   --packfile /path/to/pc/Packfile.dat \
   --hunk ScoobyClassic \
   --model CharacterScooby

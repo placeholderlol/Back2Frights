@@ -1,12 +1,12 @@
 [workspace]
-members = [".", "crates/refrighted-viewer"]
+members = [".", "crates/back2frights-viewer"]
 
 [package]
-name = "refrighted-packfile"
+name = "back2frights-packfile"
 version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
-description = "Read PC ReFrighted packfile archives"
+description = "Read PC Back2Frights packfile archives"
 
 [[bin]]
 name = "packfile"

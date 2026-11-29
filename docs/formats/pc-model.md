@@ -67,7 +67,7 @@ strides 36 and 48. Index lengths are 1,728 and 12,876 bytes.
 
 ## Draw records and batches
 
-Initialized by `0x4a2330` (`ReFrighted_InitializeModelDrawData`). Each draw
+Initialized by `0x4a2330` (named `ReFrighted_InitializeModelDrawData` in the preserved pre-rename Ghidra checkpoint). Each draw
 record is 80 bytes (`0x50`) at `draw_off + i * 0x50`:
 
 | Offset | Type | Meaning |

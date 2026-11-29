@@ -162,6 +162,33 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
+name = "back2frights-packfile"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "flate2",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "back2frights-viewer"
+version = "0.1.0"
+dependencies = [
+ "back2frights-packfile",
+ "bytemuck",
+ "clap",
+ "glam",
+ "png",
+ "pollster",
+ "thiserror 2.0.21",
+ "wgpu",
+ "winit",
+]
+
+[[package]]
 name = "bit-set"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1489,33 +1516,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "580c875845b41ecb1564ad1ae4703044cef774145e3d7a94dc2b3fa7c97868fd"
 dependencies = [
  "bitflags 2.13.2",
-]
-
-[[package]]
-name = "refrighted-packfile"
-version = "0.1.0"
-dependencies = [
- "clap",
- "flate2",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "refrighted-viewer"
-version = "0.1.0"
-dependencies = [
- "bytemuck",
- "clap",
- "glam",
- "png",
- "pollster",
- "refrighted-packfile",
- "thiserror 2.0.21",
- "wgpu",
- "winit",
 ]
 
 [[package]]

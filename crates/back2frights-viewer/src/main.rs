@@ -2,16 +2,16 @@
 
 use std::path::PathBuf;
 
-use clap::Parser;
-use refrighted_viewer::{
+use back2frights_viewer::{
     DEFAULT_HEIGHT, DEFAULT_PITCH_DEG, DEFAULT_WIDTH, DEFAULT_YAW_DEG, HunkSelector, SceneData,
     SceneLoadOptions, list_hunks_from_packfile, render_offscreen, run_window, write_png,
 };
+use clap::Parser;
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "refrighted-viewer",
-    about = "Native wgpu 3D textured model renderer for ReFrighted PC packfiles"
+    name = "back2frights-viewer",
+    about = "Native wgpu 3D textured model renderer for Back2Frights PC packfiles"
 )]
 struct Cli {
     /// Path to PC Packfile.dat
