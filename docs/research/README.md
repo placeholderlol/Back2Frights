@@ -33,3 +33,5 @@ MIME types are libmagic 5.46 guesses using the first 65,536 bytes or the whole f
 ## Prior research leads
 
 An earlier local modding note reports a packfile index with 1,603 entries and refers to a work log at `~/Games/FirstFrights/work/MODLOG.md`. It also describes experiments on modified files. The work directory was absent in this search. These are leads from another investigation. Validate the claims against the fingerprinted archive before promoting any field layout to a specification. The note can be found on this machine under `~/.claude/projects/-home-tom-void/memory/first-frights-modding.md`.
+
+The subsequent [PC packfile investigation](../formats/pc-packfile.md) verified the entry count and payload layout, measured duplicate hashes, and tested the proposed offset interpretation across the complete directory.
