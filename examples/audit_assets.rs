@@ -2,7 +2,7 @@ use std::{collections::BTreeMap, error::Error, io};
 
 use back2frights_packfile::{
     Packfile,
-    assets::{AnimationClips, HunkFile, Manifest, MeshBuffers, Model, Texture2d},
+    assets::{AnimationClips, EntityPlacement, HunkFile, Manifest, MeshBuffers, Model, Texture2d},
 };
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -22,6 +22,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut skinned_draws = 0;
     let mut model_batches = 0;
     let mut model_materials = 0;
+    let mut placements = 0;
+    let mut placed_entities = 0;
+    let mut entity_transforms = 0;
+    let mut entity_model_refs = 0;
+    let mut entity_links = 0;
     for entry in entries {
         let bytes = pack.read_entry(entry.index, 32 * 1024 * 1024)?;
         let format = match bytes.as_slice() {
@@ -64,6 +69,21 @@ fn main() -> Result<(), Box<dyn Error>> {
                             }
                             model_materials += model.materials().len();
                         }
+                        b"EntityPlacement" => {
+                            let placement = EntityPlacement::parse(&resource).map_err(|error| {
+                                let name = String::from_utf8_lossy(resource.name);
+                                io::Error::other(format!("entry {} {name}: {error}", entry.index))
+                            })?;
+                            placements += 1;
+                            placed_entities += placement.entities().len();
+                            entity_links += placement.links().len();
+                            for entity in placement.entities() {
+                                if entity.world_transform().is_some() {
+                                    entity_transforms += 1;
+                                }
+                                entity_model_refs += entity.model_stems().len();
+                            }
+                        }
                         _ => (),
                     }
                 }
@@ -98,5 +118,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("skinned draws\t{skinned_draws}");
     println!("model batches\t{model_batches}");
     println!("model materials\t{model_materials}");
+    println!("entity placements\t{placements}");
+    println!("placed entities\t{placed_entities}");
+    println!("entity transforms\t{entity_transforms}");
+    println!("entity model refs\t{entity_model_refs}");
+    println!("entity links\t{entity_links}");
     Ok(())
 }
