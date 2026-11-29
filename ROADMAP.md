@@ -4,7 +4,7 @@ See [PROGRESS.md](PROGRESS.md) for current work and verification. Start implemen
 
 ## Installation inventory and format research
 
-Record the PC release and inventory the local installation. Identify candidate files for a minimal scene and document confirmed format fields and outstanding questions. Keep original game files outside the checkout.
+The PC source archive is inventoried, and its outer packfile directory and compressed payloads are readable. A candidate next research task is to identify one non-shader entry by corroborating its stored hash and decoded structure. Use that evidence to select the next format investigation. The original game’s lookup precedence and retail edition remain open.
 
 ## First native scene
 

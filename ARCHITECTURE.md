@@ -8,6 +8,10 @@ The target is a native Rust application for GNU/Linux and Windows. It will load 
 
 Keep file parsing separate from game behavior so that each format can be tested against independently authored fixtures. Document the source files, observed field layouts, and compatibility limits in [docs/formats](docs/formats/). Let the first playable scene establish which runtime interfaces are needed.
 
+## Implemented archive access
+
+The `refrighted-packfile` Rust library owns a seekable input and exposes entries in directory order. A caller can look up an entry by index or stored hash and decode it into a writer or a size-limited buffer. The CLI uses the same API. Future asset loading can keep the archive open and request individual entries directly. Hash-only lookups that match several entries return the candidate indices. Resolving those matches to logical assets will require evidence about paths and runtime lookup rules. [PC packfile format](docs/formats/pc-packfile.md) · [Reader guide](docs/packfile-cli.md)
+
 ## Runtime and rendering
 
 Begin by reproducing the behavior and presentation of a small representative scene. Keep game simulation timing independent of renderer frame rate. Define repeatable scenes and conditions for measuring frame times and frame pacing.

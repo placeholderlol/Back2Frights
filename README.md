@@ -2,7 +2,13 @@
 
 ReFrighted is an independent open-source compatibility engine project for the PC release of *Scooby-Doo! First Frights*. Players will supply their own copy of the original game. The project will distribute its independently authored work and keep original game files, artwork, and code outside the repository and releases.
 
-The project is at the documentation and research stage. The initial PC archive inventory and research notes are in [docs/research](docs/research/). Track current work and open questions in [PROGRESS.md](PROGRESS.md).
+The first implemented component is a Rust library and command-line reader for the original PC packfile. To enumerate entries from a local install:
+
+```sh
+cargo run --locked --bin packfile -- list /path/to/pc/Packfile.dat --json
+```
+
+The [reader guide](docs/packfile-cli.md) covers inspection, extraction and use from Rust. The [format specification](docs/formats/pc-packfile.md) explains the underlying evidence. Track current work and open questions in [PROGRESS.md](PROGRESS.md).
 
 ## Goals
 
