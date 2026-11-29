@@ -2,6 +2,23 @@
 
 #![forbid(unsafe_code)]
 
+pub mod assets;
+
+/// Hash a canonical PC packfile path, without its mount alias or leading `./`.
+///
+/// The archive lookup folds ASCII uppercase, stops at the first NUL and
+/// sign-extends each byte before XOR. Supply forward slashes, as produced by
+/// the game's path join. This works on bytes independently of the host locale.
+pub fn packfile_name_hash(path: &[u8]) -> u32 {
+    path.iter()
+        .copied()
+        .take_while(|&byte| byte != 0)
+        .fold(0x811c_9dc5, |hash, byte| {
+            let folded = byte.to_ascii_lowercase() as i8 as i32 as u32;
+            (hash ^ folded).wrapping_mul(0x0100_0193)
+        })
+}
+
 use std::{
     collections::TryReserveError,
     fs::File,

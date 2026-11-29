@@ -5,3 +5,8 @@ Keep one note per file format once there is enough evidence to describe it. Incl
 Label inferred fields and open questions. Include the observations that support an inference and what would confirm it. Link the research or reproduction steps and any independently authored test fixtures. Keep extracts of original game data outside the repository.
 
 [PC Packfile.dat](pc-packfile.md) documents the verified directory, entry wrappers and compression in the reference copy.
+
+- [PC .files manifests](pc-hunk-manifest.md)
+- [PC .hnk containers](pc-hunk.md)
+- [PC RenderTextureSet](pc-texture.md)
+- [PC RenderModelTemplate and embedded clip directory](pc-model.md)
