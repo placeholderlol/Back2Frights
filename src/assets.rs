@@ -4,9 +4,13 @@ mod files;
 mod graphics;
 mod hunk;
 mod model;
+mod placement;
 mod texture_decode;
 
-pub use files::{Directive, Manifest, ManifestError};
+pub use files::{
+    Directive, Manifest, ManifestChain, ManifestError, ManifestResolveError, ResolvedEntry,
+    ResolvedHunk, ResolvedManifest,
+};
 pub use graphics::{
     AnimationClip, AnimationClips, GraphicsError, MeshBuffer, MeshBuffers, MipLevel, Texture2d,
     TextureFormat, VertexElement,
@@ -16,6 +20,10 @@ pub use model::{
     Attachment, DecodedVertex, DrawBatch, DrawRecord, Material, MaterialParam, MaterialParamValue,
     Model, PrimitiveType, SkinData,
 };
+pub use placement::{
+    EntityLink, EntityPlacement, EntityProperty, EntityRecord, EntityRef, PlacementError,
+    PropertyValue,
+};
 
 fn u16_le(bytes: &[u8]) -> u16 {
     u16::from_le_bytes(bytes[..2].try_into().expect("two-byte field"))
@@ -23,4 +31,20 @@ fn u16_le(bytes: &[u8]) -> u16 {
 
 fn u32_le(bytes: &[u8]) -> u32 {
     u32::from_le_bytes(bytes[..4].try_into().expect("four-byte field"))
+}
+
+pub(crate) fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = s.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then(|| &s[prefix.len()..])
+}
+
+pub(crate) fn strip_suffix_ignore_ascii_case<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
+    let start = s.len().checked_sub(suffix.len())?;
+    let tail = s.get(start..)?;
+    tail.eq_ignore_ascii_case(suffix).then(|| &s[..start])
+}
+
+pub(crate) fn has_suffix_ignore_ascii_case(s: &str, suffix: &str) -> bool {
+    strip_suffix_ignore_ascii_case(s, suffix).is_some()
 }

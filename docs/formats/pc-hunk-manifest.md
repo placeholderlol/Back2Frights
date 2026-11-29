@@ -19,8 +19,16 @@ the directive token. It formats a `hunkfile` argument with `%s.hnk` at
 The Rust `Manifest` parser preserves directive order and spelling, strips the
 argument quotes, and validates arity, numbers and the two header directives.
 It accepts LF and CRLF and skips blank lines. Its output gives the caller the
-dependency and alias declarations. Engine tokenization outside the observed
-line grammar, locale fallback and alias precedence remain open.
+dependency and alias declarations.
+
+`ManifestChain::resolve` builds on `Manifest` to resolve a manifest's full
+dependency closure from a `Packfile`: normalizing root and `if_language` targets
+under `pc/hunkfiles/<name>.files`, resolving `hunkfile` stems to
+`pc/hunkfiles/<stem>.hnk` archive entries, collecting `Shader` stems and
+`alias` `(original, alias)` pairs with case-insensitive `resolve_alias` lookup,
+and guarding against cycles via visited entry indices. Engine tokenization
+outside the observed line grammar, locale fallback and alias precedence remain
+open.
 
 For a small non-shader correspondence, archive entry 450 requests the English
 manifest at entry 780, which names the hunk at entry 9 and aliases its

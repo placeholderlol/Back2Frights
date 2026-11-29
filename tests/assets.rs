@@ -1,10 +1,14 @@
+use std::io::{Cursor, Write};
+
 use back2frights_packfile::{
+    Packfile,
     assets::{
-        Directive, GraphicsError, HunkError, HunkFile, Manifest, MeshBuffers, Texture2d,
-        TextureFormat,
+        Directive, GraphicsError, HunkError, HunkFile, Manifest, ManifestChain,
+        ManifestResolveError, MeshBuffers, Texture2d, TextureFormat,
     },
     packfile_name_hash,
 };
+use flate2::{Compression, write::ZlibEncoder};
 
 fn chunk(out: &mut Vec<u8>, tag: u32, payload: &[u8]) {
     out.extend((payload.len() as u32).to_le_bytes());
@@ -284,4 +288,107 @@ fn animation_directory_reads_fixed_records_and_validates_the_range() {
         AnimationClips::parse(&parsed).unwrap_err(),
         GraphicsError::AnimationDirectory
     );
+}
+
+fn synthetic_packfile(items: &[(&str, &[u8])]) -> Packfile<Cursor<Vec<u8>>> {
+    let header_size = 8usize;
+    let record_size = 12usize;
+    let mut bytes = Vec::from(&b"PAK\0"[..]);
+    bytes.extend_from_slice(&(items.len() as u32).to_le_bytes());
+    bytes.resize(header_size + record_size * items.len(), 0);
+
+    for (index, &(path, payload)) in items.iter().enumerate() {
+        let offset = bytes.len();
+        let mut zlib = ZlibEncoder::new(Vec::new(), Compression::default());
+        zlib.write_all(payload).unwrap();
+        let compressed = zlib.finish().unwrap();
+        bytes.extend_from_slice(b"!ZLS");
+        bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&compressed);
+
+        let rec = header_size + record_size * index;
+        bytes[rec..rec + 4].copy_from_slice(&packfile_name_hash(path.as_bytes()).to_le_bytes());
+        bytes[rec + 4..rec + 8].copy_from_slice(&(offset as u32).to_le_bytes());
+        bytes[rec + 8..rec + 12].copy_from_slice(&((8 + compressed.len()) as u32).to_le_bytes());
+    }
+
+    Packfile::from_reader(Cursor::new(bytes)).unwrap()
+}
+
+#[test]
+fn manifest_chain_resolves_language_aliases_and_cycles() {
+    let root = b"maxassetcount 10\r\nstringbuffersizebytes 64\r\n\
+                 hunkfile \"Base\"\r\nhunkfile \"Extra.HNK\"\r\n\
+                 Shader \"solid\"\r\nalias \"OrigBase\" \"SharedAlias\"\r\n\
+                 if_language \"en-GB\" \"Level01_en_GB.files\"\r\n\
+                 if_language \"fr\" \"Missing_fr.files\"\r\n";
+    let en_gb = b"maxassetcount 4\r\nstringbuffersizebytes 32\r\n\
+                  hunkfile \"LocEn\"\r\nShader \"overlay\"\r\n\
+                  alias \"OrigEn\" \"SharedAlias\"\r\n\
+                  if_language \"en-GB\" \"PC\\Hunkfiles\\Level01\"\r\n";
+    let dummy_hnk = hunk("Example", "Dummy", &[]);
+    let mut archive = synthetic_packfile(&[
+        ("pc/hunkfiles/Level01.files", root),
+        ("pc/hunkfiles/Level01_en_GB.files", en_gb),
+        ("pc/hunkfiles/Base.hnk", &dummy_hnk),
+        ("pc/hunkfiles/Extra.hnk", &dummy_hnk),
+        ("pc/hunkfiles/LocEn.hnk", &dummy_hnk),
+    ]);
+
+    let chain =
+        ManifestChain::resolve(&mut archive, "PC\\Hunkfiles\\Level01", Some("EN-gb")).unwrap();
+    assert_eq!(chain.manifests().len(), 2);
+    assert_eq!(chain.manifests()[0].path, "pc/hunkfiles/Level01.files");
+    assert_eq!(chain.manifests()[0].entry_index, 0);
+    assert_eq!(
+        chain.manifests()[1].path,
+        "pc/hunkfiles/Level01_en_GB.files"
+    );
+    assert_eq!(chain.manifests()[1].entry_index, 1);
+
+    assert_eq!(chain.hunkfiles().len(), 3);
+    assert_eq!(
+        (
+            chain.hunkfiles()[0].stem.as_str(),
+            chain.hunkfiles()[0].path.as_str(),
+            chain.hunkfiles()[0].entry_index
+        ),
+        ("Base", "pc/hunkfiles/Base.hnk", 2)
+    );
+    assert_eq!(
+        (
+            chain.hunkfiles()[1].stem.as_str(),
+            chain.hunkfiles()[1].path.as_str(),
+            chain.hunkfiles()[1].entry_index
+        ),
+        ("Extra", "pc/hunkfiles/Extra.hnk", 3)
+    );
+    assert_eq!(
+        (
+            chain.hunkfiles()[2].stem.as_str(),
+            chain.hunkfiles()[2].path.as_str(),
+            chain.hunkfiles()[2].entry_index
+        ),
+        ("LocEn", "pc/hunkfiles/LocEn.hnk", 4)
+    );
+    assert_eq!(chain.shaders(), &["solid", "overlay"]);
+    assert_eq!(
+        chain.aliases(),
+        &[
+            ("OrigBase".to_owned(), "SharedAlias".to_owned()),
+            ("OrigEn".to_owned(), "SharedAlias".to_owned()),
+        ]
+    );
+    assert_eq!(chain.resolve_alias("sharedalias"), Some("OrigEn"));
+    assert_eq!(chain.resolve_alias("missing"), None);
+
+    // Without a matching language, only the root manifest is resolved.
+    let base_only = ManifestChain::resolve(&mut archive, "Level01.files", None).unwrap();
+    assert_eq!(base_only.manifests().len(), 1);
+    assert_eq!(base_only.hunkfiles().len(), 2);
+    assert_eq!(base_only.resolve_alias("SharedAlias"), Some("OrigBase"));
+
+    // Selecting a language whose child manifest is absent reports an Archive error.
+    let err = ManifestChain::resolve(&mut archive, "Level01", Some("fr")).unwrap_err();
+    assert!(matches!(err, ManifestResolveError::Archive { .. }));
 }
