@@ -216,6 +216,8 @@ impl SyntheticBuilder {
 
         // Draw 0 (rigid): flags=0, batch_count=1, decl=0, buf=0, data=0x286, name=draw0_name, mat_ptrs=0x27a
         write_u32(&mut d, 0x1da + 0x20, 0);
+        write_u16(&mut d, 0x1da + 0x22, 2);
+        write_u16(&mut d, 0x1da + 0x24, 5);
         write_u16(&mut d, 0x1da + 0x26, 1);
         write_u32(&mut d, 0x1da + 0x3c, 0);
         write_u32(&mut d, 0x1da + 0x40, 0);
@@ -485,6 +487,8 @@ fn parses_rigid_and_skinned_model_materials_and_bind_pose() {
 
     let d0 = &model.draws()[0];
     assert!(!d0.is_skinned());
+    assert_eq!(d0.cull_selector(), 2);
+    assert_eq!(d0.render_queue, 5);
     assert_eq!(d0.name, "HeadProp");
     assert_eq!(d0.batches.len(), 1);
     assert_eq!(d0.batches[0].material_index, 1);
@@ -492,6 +496,8 @@ fn parses_rigid_and_skinned_model_materials_and_bind_pose() {
 
     let d1 = &model.draws()[1];
     assert!(d1.is_skinned());
+    assert_eq!(d1.cull_selector(), 0);
+    assert_eq!(d1.render_queue, 0);
     assert_eq!(d1.name, "BodySkin");
     let skin = d1.skin.as_ref().unwrap();
     assert_eq!(skin.bone_count, 3);

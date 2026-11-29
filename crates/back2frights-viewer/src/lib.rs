@@ -4,6 +4,7 @@
 
 pub mod inspect;
 pub mod material;
+mod pc_material;
 pub mod renderer;
 pub mod scene;
 

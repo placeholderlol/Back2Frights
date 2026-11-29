@@ -11,7 +11,7 @@ use back2frights_packfile::{
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat3, Mat4, Vec3, Vec4};
 
-use crate::ViewerError;
+use crate::{ViewerError, material::MaterialSettings, pc_material::PcDrawState};
 
 const MAX_HUNK_BYTES: usize = 128 * 1024 * 1024;
 
@@ -280,12 +280,35 @@ impl SceneData {
         locale: Option<&str>,
         model_name: Option<&str>,
     ) -> Result<Self, ViewerError> {
+        Self::load_from_sources(packfile_path, primary, extra, locale, model_name, false)
+            .map(|(scene, _)| scene)
+    }
+
+    /// Load a model together with PC draw-state overrides keyed to the assembled batches.
+    pub fn from_sources_packfile_with_states(
+        packfile_path: impl AsRef<Path>,
+        primary: &SceneSource,
+        extra: &[SceneSource],
+        locale: Option<&str>,
+        model_name: Option<&str>,
+    ) -> Result<(Self, MaterialSettings), ViewerError> {
+        Self::load_from_sources(packfile_path, primary, extra, locale, model_name, true)
+    }
+
+    fn load_from_sources(
+        packfile_path: impl AsRef<Path>,
+        primary: &SceneSource,
+        extra: &[SceneSource],
+        locale: Option<&str>,
+        model_name: Option<&str>,
+        use_pc_states: bool,
+    ) -> Result<(Self, MaterialSettings), ViewerError> {
         let mut archive = Packfile::open(packfile_path)?;
         let resolved = resolve_sources(&mut archive, primary, extra, locale)?;
         let buffers = read_entries(&mut archive, &resolved.entries)?;
         let refs: Vec<&[u8]> = buffers.iter().map(Vec::as_slice).collect();
         let (first, rest) = refs.split_first().ok_or(ViewerError::NoRenderableModel)?;
-        Self::from_hunk_bytes(first, rest, model_name)
+        Self::build_from_hunks(first, rest, model_name, use_pc_states)
     }
 
     /// Load a full level or region scene from `Packfile.dat` using manifests, hunks, and `EntityPlacement`.
@@ -293,6 +316,23 @@ impl SceneData {
         packfile_path: impl AsRef<Path>,
         options: &LevelLoadOptions,
     ) -> Result<(Self, LevelLoadStats), ViewerError> {
+        Self::load_level_packfile(packfile_path, options, false)
+            .map(|(scene, stats, _)| (scene, stats))
+    }
+
+    /// Load a level together with PC draw-state overrides keyed to the assembled batches.
+    pub fn from_level_packfile_with_states(
+        packfile_path: impl AsRef<Path>,
+        options: &LevelLoadOptions,
+    ) -> Result<(Self, LevelLoadStats, MaterialSettings), ViewerError> {
+        Self::load_level_packfile(packfile_path, options, true)
+    }
+
+    fn load_level_packfile(
+        packfile_path: impl AsRef<Path>,
+        options: &LevelLoadOptions,
+        use_pc_states: bool,
+    ) -> Result<(Self, LevelLoadStats, MaterialSettings), ViewerError> {
         let mut archive = Packfile::open(packfile_path)?;
         let locale = options.locale.as_deref();
         let resolved = resolve_sources(&mut archive, &options.primary, &options.extra, locale)?;
@@ -323,7 +363,7 @@ impl SceneData {
         }
 
         let refs: Vec<&[u8]> = buffers.iter().map(Vec::as_slice).collect();
-        Self::from_level_hunk_bytes(&refs, &aliases, scene_name)
+        Self::build_level_hunks(&refs, &aliases, scene_name, use_pc_states)
     }
 
     /// Assemble a level scene from raw in-memory `.hnk` buffers and optional `(original, alias)` pairs.
@@ -332,6 +372,16 @@ impl SceneData {
         aliases: &[(String, String)],
         scene_name: String,
     ) -> Result<(Self, LevelLoadStats), ViewerError> {
+        Self::build_level_hunks(hunk_buffers, aliases, scene_name, false)
+            .map(|(scene, stats, _)| (scene, stats))
+    }
+
+    fn build_level_hunks(
+        hunk_buffers: &[&[u8]],
+        aliases: &[(String, String)],
+        scene_name: String,
+        use_pc_states: bool,
+    ) -> Result<(Self, LevelLoadStats, MaterialSettings), ViewerError> {
         let mut textures = Vec::new();
         let mut texture_map: HashMap<String, usize> = HashMap::new();
         let mut parsed_hunks = Vec::with_capacity(hunk_buffers.len());
@@ -418,14 +468,15 @@ impl SceneData {
 
         stats.unique_models_used = used_model_indices.len();
         let mut missing_textures = HashSet::new();
-        let scene = Self::from_model_instances(
+        let (scene, materials) = Self::build_model_instances(
             scene_name,
             &instances,
             textures,
             &texture_map,
             &mut missing_textures,
+            use_pc_states,
         )?;
-        Ok((scene, stats))
+        Ok((scene, stats, materials))
     }
 
     /// Load a `RenderModelTemplate` and all available textures from raw in-memory `.hnk` buffers.
@@ -434,6 +485,15 @@ impl SceneData {
         extra_hunks: &[&[u8]],
         model_name: Option<&str>,
     ) -> Result<Self, ViewerError> {
+        Self::build_from_hunks(primary_hunk, extra_hunks, model_name, false).map(|(scene, _)| scene)
+    }
+
+    fn build_from_hunks(
+        primary_hunk: &[u8],
+        extra_hunks: &[&[u8]],
+        model_name: Option<&str>,
+        use_pc_states: bool,
+    ) -> Result<(Self, MaterialSettings), ViewerError> {
         let mut textures = Vec::new();
         let mut texture_map: HashMap<String, usize> = HashMap::new();
 
@@ -445,12 +505,13 @@ impl SceneData {
         let (resolved_name, model) = select_model(&primary, model_name)?;
         let mut missing_set = HashSet::new();
 
-        Self::from_model_instances(
+        Self::build_model_instances(
             resolved_name,
             &[ModelInstance::identity(&model)],
             textures,
             &texture_map,
             &mut missing_set,
+            use_pc_states,
         )
     }
 
@@ -480,8 +541,28 @@ impl SceneData {
         texture_map: &HashMap<String, usize>,
         missing_textures: &mut HashSet<String>,
     ) -> Result<Self, ViewerError> {
+        Self::build_model_instances(
+            scene_name,
+            instances,
+            textures,
+            texture_map,
+            missing_textures,
+            false,
+        )
+        .map(|(scene, _)| scene)
+    }
+
+    fn build_model_instances(
+        scene_name: String,
+        instances: &[ModelInstance<'_>],
+        textures: Vec<SceneTexture>,
+        texture_map: &HashMap<String, usize>,
+        missing_textures: &mut HashSet<String>,
+        use_pc_states: bool,
+    ) -> Result<(Self, MaterialSettings), ViewerError> {
         let mut batches: Vec<SceneBatch> = Vec::new();
-        let mut batch_lookup: HashMap<(Option<usize>, [u32; 4]), usize> = HashMap::new();
+        let mut batch_lookup = HashMap::new();
+        let mut material_settings = MaterialSettings::default();
         let mut scene_missing_textures = Vec::new();
         let mut bounds_min = [f32::INFINITY; 3];
         let mut bounds_max = [f32::NEG_INFINITY; 3];
@@ -491,6 +572,11 @@ impl SceneData {
             let xform = InstanceTransform::from_row_major(&instance.world_transform);
 
             for (draw_idx, draw) in instance.model.draws().iter().enumerate() {
+                let pc_state = if use_pc_states {
+                    PcDrawState::from_draw(draw, instance.model.scene_link_offset() == 0)
+                } else {
+                    None
+                };
                 for (batch_idx, batch) in draw.batches.iter().enumerate() {
                     // `decode_batch_vertices` already transforms vertices into bind-pose model
                     // space using `bind_pose_world_matrices`, so applying `instance.world_transform`
@@ -517,12 +603,24 @@ impl SceneData {
                         diffuse_color[2].to_bits(),
                         diffuse_color[3].to_bits(),
                     ];
-                    let merge_key = (texture_index, color_key);
-                    let target_idx = if let Some(&idx) = batch_lookup.get(&merge_key) {
-                        idx
+                    // Blended geometry needs local bounds so submission can sort it by depth.
+                    let can_merge = pc_state.is_none_or(|state| state.queue.writes_opaque_color());
+                    let merge_key = (texture_index, color_key, pc_state);
+                    let existing = if can_merge {
+                        batch_lookup.get(&merge_key).copied()
                     } else {
+                        None
+                    };
+                    let target_idx = existing.unwrap_or_else(|| {
                         let idx = batches.len();
-                        batch_lookup.insert(merge_key, idx);
+                        if can_merge {
+                            batch_lookup.insert(merge_key, idx);
+                        }
+                        if let Some(state) = pc_state {
+                            material_settings
+                                .batch_overrides
+                                .insert(idx, state.material_state());
+                        }
                         batches.push(SceneBatch {
                             draw_name: draw.name.to_owned(),
                             vertices: Vec::new(),
@@ -532,43 +630,14 @@ impl SceneData {
                             texture_stem,
                         });
                         idx
-                    };
-
-                    let target_batch = &mut batches[target_idx];
-                    let base_vertex = target_batch.vertices.len() as u32;
-                    target_batch.vertices.reserve(decoded.len());
-                    target_batch.indices.reserve(decoded.len());
-
-                    for v in &decoded {
-                        let pos = xform.transform_position(v.position);
-                        let normal = xform.transform_normal(v.normal);
-                        for axis in 0..3 {
-                            bounds_min[axis] = bounds_min[axis].min(pos[axis]);
-                            bounds_max[axis] = bounds_max[axis].max(pos[axis]);
-                        }
-                        target_batch.vertices.push(GpuVertex {
-                            position: pos,
-                            normal,
-                            uv: v.uv,
-                            color: v.color,
-                        });
-                    }
-
-                    let count = decoded.len() as u32;
-                    let mut i = 0;
-                    while i + 2 < count {
-                        if xform.flip_winding {
-                            target_batch.indices.push(base_vertex + i);
-                            target_batch.indices.push(base_vertex + i + 2);
-                            target_batch.indices.push(base_vertex + i + 1);
-                        } else {
-                            target_batch.indices.push(base_vertex + i);
-                            target_batch.indices.push(base_vertex + i + 1);
-                            target_batch.indices.push(base_vertex + i + 2);
-                        }
-                        i += 3;
-                    }
-
+                    });
+                    append_geometry(
+                        &mut batches[target_idx],
+                        &decoded,
+                        &xform,
+                        &mut bounds_min,
+                        &mut bounds_max,
+                    );
                     vertex_count += decoded.len();
                 }
             }
@@ -588,7 +657,7 @@ impl SceneData {
         let dz = bounds_max[2] - bounds_min[2];
         let radius = (0.5 * (dx * dx + dy * dy + dz * dz).sqrt()).max(1e-3);
 
-        Ok(Self {
+        let scene = Self {
             model_name: scene_name,
             batches,
             textures,
@@ -597,7 +666,42 @@ impl SceneData {
             center,
             radius,
             missing_textures: scene_missing_textures,
-        })
+        };
+        Ok((scene, material_settings))
+    }
+}
+
+fn append_geometry(
+    batch: &mut SceneBatch,
+    vertices: &[back2frights_packfile::assets::DecodedVertex],
+    transform: &InstanceTransform,
+    bounds_min: &mut [f32; 3],
+    bounds_max: &mut [f32; 3],
+) {
+    let base_vertex = batch.vertices.len() as u32;
+    batch.vertices.reserve(vertices.len());
+    batch.indices.reserve(vertices.len());
+    for vertex in vertices {
+        let position = transform.transform_position(vertex.position);
+        for axis in 0..3 {
+            bounds_min[axis] = bounds_min[axis].min(position[axis]);
+            bounds_max[axis] = bounds_max[axis].max(position[axis]);
+        }
+        batch.vertices.push(GpuVertex {
+            position,
+            normal: transform.transform_normal(vertex.normal),
+            uv: vertex.uv,
+            color: vertex.color,
+        });
+    }
+    let offsets = if transform.flip_winding {
+        [0, 2, 1]
+    } else {
+        [0, 1, 2]
+    };
+    for triangle in 0..(vertices.len() as u32 / 3) {
+        let start = base_vertex + triangle * 3;
+        batch.indices.extend(offsets.map(|offset| start + offset));
     }
 }
 

@@ -110,7 +110,10 @@ pub struct SkinData {
 #[derive(Clone, Debug, PartialEq)]
 pub struct DrawRecord<'a> {
     pub bounds: [f32; 8],
+    /// Packed low 16-bit draw flags and high 16-bit cull selector.
     pub flags: u32,
+    /// Serialized queue override. Zero selects the model instance's default queue.
+    pub render_queue: u16,
     pub declaration_index: usize,
     pub buffer_index: usize,
     pub name: &'a str,
@@ -119,6 +122,11 @@ pub struct DrawRecord<'a> {
 }
 
 impl DrawRecord<'_> {
+    /// Serialized selector used by the PC renderer to choose the cull state.
+    pub fn cull_selector(&self) -> u16 {
+        (self.flags >> 16) as u16
+    }
+
     /// Whether this draw record uses hardware/software skinning (`flags & 1 != 0`).
     pub fn is_skinned(&self) -> bool {
         self.flags & 1 != 0
@@ -138,6 +146,7 @@ pub struct DecodedVertex {
 #[derive(Clone, Debug)]
 pub struct Model<'a> {
     mesh: MeshBuffers<'a>,
+    scene_link_offset: u32,
     draws: Vec<DrawRecord<'a>>,
     node_parents: Vec<i16>,
     node_local_matrices: Vec<[f32; 16]>,
@@ -168,6 +177,7 @@ impl<'a> Model<'a> {
         let attachment_off = u32_le(&descriptor[0x28..]) as usize;
         let node_parents_off = u32_le(&descriptor[0x34..]) as usize;
         let node_local_matrices_off = u32_le(&descriptor[0x38..]) as usize;
+        let scene_link_offset = u32_le(&descriptor[0x40..]);
         let material_off = u32_le(&descriptor[0x44..]) as usize;
 
         let node_parents = parse_node_parents(descriptor, node_parents_off, node_count)?;
@@ -198,6 +208,7 @@ impl<'a> Model<'a> {
 
         Ok(Self {
             mesh,
+            scene_link_offset,
             draws,
             node_parents,
             node_local_matrices,
@@ -208,6 +219,12 @@ impl<'a> Model<'a> {
 
     pub fn mesh(&self) -> &MeshBuffers<'a> {
         &self.mesh
+    }
+
+    /// Raw descriptor field at `+0x40`. A zero value makes normal world registration use
+    /// the spatial scene, where the default cutout queue is remapped.
+    pub fn scene_link_offset(&self) -> u32 {
+        self.scene_link_offset
     }
 
     pub fn draws(&self) -> &[DrawRecord<'a>] {
@@ -676,6 +693,7 @@ fn parse_draws<'a>(
             *dst = f32_le(&row[i * 4..]);
         }
         let flags = u32_le(&row[0x20..]);
+        let render_queue = u16_le(&row[0x24..]);
         let batch_count = usize::from(u16_le(&row[0x26..]));
         let declaration_index = u32_le(&row[0x3c..]) as usize;
         let buffer_index = u32_le(&row[0x40..]) as usize;
@@ -745,6 +763,7 @@ fn parse_draws<'a>(
         draws.push(DrawRecord {
             bounds,
             flags,
+            render_queue,
             declaration_index,
             buffer_index,
             name,

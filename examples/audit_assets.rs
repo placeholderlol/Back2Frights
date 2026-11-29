@@ -22,6 +22,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut skinned_draws = 0;
     let mut model_batches = 0;
     let mut model_materials = 0;
+    let mut draw_queues = BTreeMap::new();
+    let mut draw_cull_modes = BTreeMap::new();
     let mut placements = 0;
     let mut placed_entities = 0;
     let mut entity_transforms = 0;
@@ -66,6 +68,8 @@ fn main() -> Result<(), Box<dyn Error>> {
                                     rigid_draws += 1;
                                 }
                                 model_batches += draw.batches.len();
+                                *draw_queues.entry(draw.render_queue).or_insert(0) += 1;
+                                *draw_cull_modes.entry(draw.cull_selector()).or_insert(0) += 1;
                             }
                             model_materials += model.materials().len();
                         }
@@ -118,6 +122,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("skinned draws\t{skinned_draws}");
     println!("model batches\t{model_batches}");
     println!("model materials\t{model_materials}");
+    for (queue, count) in draw_queues {
+        println!("model draw queue\t{count}\t{queue}");
+    }
+    for (selector, count) in draw_cull_modes {
+        println!("model draw cull selector\t{count}\t{selector}");
+    }
     println!("entity placements\t{placements}");
     println!("placed entities\t{placed_entities}");
     println!("entity transforms\t{entity_transforms}");
