@@ -35,4 +35,6 @@ REA enumerated 9,154 procedures in `Scooby.exe`, decompiled the entry point and 
 
 ## Next decision
 
+The rendering sprint mapped PC draw queues, alpha tests, culling and depth writes to the native viewer. E2_L1 street lighting effects now composite over the scene. The viewer can inspect source draws, replay camera poses, display diagnostic modes and report live submission counts. Priorities are region visibility, coplanar overlap and liquid technique inputs. [Viewer guide](docs/viewer.md)
+
 Select the next subsystem under user direction (such as per-material shader/alpha-blending states in `back2frights-viewer`, `RenderModelTemplate` keyframe animation playback, `ClankBodyTemplate` physics/collision, or remaining `.hnk` resource classes like `StringTable`/`TSEDataTable`/`TSEFontDescriptor`/`LiteScript`/`NavNetwork`/`RenderSprite`/`SqueakSample`/`SqueakStream`). Retail edition and non-PC layouts remain open.

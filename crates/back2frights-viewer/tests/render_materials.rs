@@ -211,7 +211,9 @@ fn legacy_coverage_and_material_binding_reuse() {
         stats,
         RenderStats {
             pipeline_count: 1,
-            material_binding_count: 2
+            material_binding_count: 2,
+            uploaded_textures: 0,
+            texture_bytes: 4,
         }
     );
     assert_linear(pixel(&pixels, 32, 64), [1.0, 0.0, 0.0]);

@@ -72,6 +72,7 @@ pub struct LevelLoadOptions {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct LevelLoadStats {
     pub hunks_loaded: usize,
+    pub regions_loaded: usize,
     pub static_region_models: usize,
     pub placed_instances: usize,
     pub unique_models_used: usize,
@@ -173,6 +174,62 @@ pub struct SceneData {
     pub center: [f32; 3],
     pub radius: f32,
     pub missing_textures: Vec<String>,
+}
+
+/// PC draw states and original resource identifiers for the generated scene.
+#[derive(Clone, Debug, Default)]
+pub struct SceneRenderData {
+    pub materials: MaterialSettings,
+    pub provenance: SceneProvenance,
+}
+
+/// Source information for the triangles contributed by each original batch.
+#[derive(Clone, Debug)]
+pub struct DrawSource {
+    end_triangle: usize,
+    pub model: String,
+    pub instance_index: usize,
+    pub draw: String,
+    pub draw_index: usize,
+    pub material_index: usize,
+    pub effect: String,
+    pub technique: Option<String>,
+    pub draw_flags: u16,
+    pub draw_queue: u16,
+    pub cull_selector: u16,
+}
+
+impl std::fmt::Display for DrawSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "model {:?} instance {} draw {:?} #{} material #{} effect {:?} technique {:?} flags {:#06x} queue {} cull {}",
+            self.model,
+            self.instance_index,
+            self.draw,
+            self.draw_index,
+            self.material_index,
+            self.effect,
+            self.technique,
+            self.draw_flags,
+            self.draw_queue,
+            self.cull_selector
+        )
+    }
+}
+
+/// Original draw ranges indexed by viewer batch and triangle.
+#[derive(Clone, Debug, Default)]
+pub struct SceneProvenance {
+    batches: Vec<Vec<DrawSource>>,
+}
+
+impl SceneProvenance {
+    pub fn source(&self, batch_index: usize, triangle_index: usize) -> Option<&DrawSource> {
+        let ranges = self.batches.get(batch_index)?;
+        let index = ranges.partition_point(|range| range.end_triangle <= triangle_index);
+        ranges.get(index)
+    }
 }
 
 /// List all models and textures in the selected primary and extra hunks from `Packfile.dat`.
@@ -291,7 +348,7 @@ impl SceneData {
         extra: &[SceneSource],
         locale: Option<&str>,
         model_name: Option<&str>,
-    ) -> Result<(Self, MaterialSettings), ViewerError> {
+    ) -> Result<(Self, SceneRenderData), ViewerError> {
         Self::load_from_sources(packfile_path, primary, extra, locale, model_name, true)
     }
 
@@ -302,7 +359,7 @@ impl SceneData {
         locale: Option<&str>,
         model_name: Option<&str>,
         use_pc_states: bool,
-    ) -> Result<(Self, MaterialSettings), ViewerError> {
+    ) -> Result<(Self, SceneRenderData), ViewerError> {
         let mut archive = Packfile::open(packfile_path)?;
         let resolved = resolve_sources(&mut archive, primary, extra, locale)?;
         let buffers = read_entries(&mut archive, &resolved.entries)?;
@@ -324,7 +381,7 @@ impl SceneData {
     pub fn from_level_packfile_with_states(
         packfile_path: impl AsRef<Path>,
         options: &LevelLoadOptions,
-    ) -> Result<(Self, LevelLoadStats, MaterialSettings), ViewerError> {
+    ) -> Result<(Self, LevelLoadStats, SceneRenderData), ViewerError> {
         Self::load_level_packfile(packfile_path, options, true)
     }
 
@@ -332,7 +389,7 @@ impl SceneData {
         packfile_path: impl AsRef<Path>,
         options: &LevelLoadOptions,
         use_pc_states: bool,
-    ) -> Result<(Self, LevelLoadStats, MaterialSettings), ViewerError> {
+    ) -> Result<(Self, LevelLoadStats, SceneRenderData), ViewerError> {
         let mut archive = Packfile::open(packfile_path)?;
         let locale = options.locale.as_deref();
         let resolved = resolve_sources(&mut archive, &options.primary, &options.extra, locale)?;
@@ -381,7 +438,7 @@ impl SceneData {
         aliases: &[(String, String)],
         scene_name: String,
         use_pc_states: bool,
-    ) -> Result<(Self, LevelLoadStats, MaterialSettings), ViewerError> {
+    ) -> Result<(Self, LevelLoadStats, SceneRenderData), ViewerError> {
         let mut textures = Vec::new();
         let mut texture_map: HashMap<String, usize> = HashMap::new();
         let mut parsed_hunks = Vec::with_capacity(hunk_buffers.len());
@@ -412,6 +469,7 @@ impl SceneData {
 
         let mut instances: Vec<ModelInstance<'_>> = Vec::new();
         let mut seen_region_models: HashSet<String> = HashSet::new();
+        let mut loaded_regions = HashSet::new();
         let mut used_model_indices: HashSet<usize> = HashSet::new();
         let mut missing_model_set: HashSet<String> = HashSet::new();
         let mut stats = LevelLoadStats {
@@ -436,6 +494,7 @@ impl SceneData {
                         && !models[model_idx].1.draws().is_empty()
                     {
                         instances.push(ModelInstance::identity(&models[model_idx].1));
+                        loaded_regions.insert(placement_name.to_ascii_lowercase());
                         used_model_indices.insert(model_idx);
                         stats.static_region_models += 1;
                     }
@@ -467,6 +526,7 @@ impl SceneData {
         }
 
         stats.unique_models_used = used_model_indices.len();
+        stats.regions_loaded = loaded_regions.len();
         let mut missing_textures = HashSet::new();
         let (scene, materials) = Self::build_model_instances(
             scene_name,
@@ -493,7 +553,7 @@ impl SceneData {
         extra_hunks: &[&[u8]],
         model_name: Option<&str>,
         use_pc_states: bool,
-    ) -> Result<(Self, MaterialSettings), ViewerError> {
+    ) -> Result<(Self, SceneRenderData), ViewerError> {
         let mut textures = Vec::new();
         let mut texture_map: HashMap<String, usize> = HashMap::new();
 
@@ -559,16 +619,16 @@ impl SceneData {
         texture_map: &HashMap<String, usize>,
         missing_textures: &mut HashSet<String>,
         use_pc_states: bool,
-    ) -> Result<(Self, MaterialSettings), ViewerError> {
+    ) -> Result<(Self, SceneRenderData), ViewerError> {
         let mut batches: Vec<SceneBatch> = Vec::new();
         let mut batch_lookup = HashMap::new();
-        let mut material_settings = MaterialSettings::default();
+        let mut render_data = SceneRenderData::default();
         let mut scene_missing_textures = Vec::new();
         let mut bounds_min = [f32::INFINITY; 3];
         let mut bounds_max = [f32::NEG_INFINITY; 3];
         let mut vertex_count = 0usize;
 
-        for instance in instances {
+        for (instance_index, instance) in instances.iter().enumerate() {
             let xform = InstanceTransform::from_row_major(&instance.world_transform);
 
             for (draw_idx, draw) in instance.model.draws().iter().enumerate() {
@@ -588,8 +648,8 @@ impl SceneData {
 
                     let material = &instance.model.materials()[batch.material_index];
                     let diffuse_color = material.diffuse_color();
-                    let texture_stem = material.diffuse_texture_stem().map(str::to_owned);
-                    let texture_index = texture_stem.as_deref().and_then(|stem| {
+                    let texture_stem = material.diffuse_texture_stem();
+                    let texture_index = texture_stem.and_then(|stem| {
                         let found = lookup_texture(texture_map, stem);
                         if found.is_none() && missing_textures.insert(stem.to_ascii_lowercase()) {
                             scene_missing_textures.push(stem.to_owned());
@@ -605,7 +665,12 @@ impl SceneData {
                     ];
                     // Blended geometry needs local bounds so submission can sort it by depth.
                     let can_merge = pc_state.is_none_or(|state| state.queue.writes_opaque_color());
-                    let merge_key = (texture_index, color_key, pc_state);
+                    let missing_stem = if use_pc_states && texture_index.is_none() {
+                        texture_stem
+                    } else {
+                        None
+                    };
+                    let merge_key = (texture_index, color_key, pc_state, missing_stem);
                     let existing = if can_merge {
                         batch_lookup.get(&merge_key).copied()
                     } else {
@@ -617,7 +682,8 @@ impl SceneData {
                             batch_lookup.insert(merge_key, idx);
                         }
                         if let Some(state) = pc_state {
-                            material_settings
+                            render_data
+                                .materials
                                 .batch_overrides
                                 .insert(idx, state.material_state());
                         }
@@ -627,8 +693,11 @@ impl SceneData {
                             indices: Vec::new(),
                             diffuse_color,
                             texture_index,
-                            texture_stem,
+                            texture_stem: texture_stem.map(str::to_owned),
                         });
+                        if use_pc_states {
+                            render_data.provenance.batches.push(Vec::new());
+                        }
                         idx
                     });
                     append_geometry(
@@ -638,6 +707,21 @@ impl SceneData {
                         &mut bounds_min,
                         &mut bounds_max,
                     );
+                    if use_pc_states {
+                        render_data.provenance.batches[target_idx].push(DrawSource {
+                            end_triangle: batches[target_idx].indices.len() / 3,
+                            model: String::from_utf8_lossy(instance.model.name()).into_owned(),
+                            instance_index,
+                            draw: draw.name.to_owned(),
+                            draw_index: draw_idx,
+                            material_index: batch.material_index,
+                            effect: material.shader_name.to_owned(),
+                            technique: material.technique_name.map(str::to_owned),
+                            draw_flags: draw.flags as u16,
+                            draw_queue: draw.render_queue,
+                            cull_selector: draw.cull_selector(),
+                        });
+                    }
                     vertex_count += decoded.len();
                 }
             }
@@ -667,7 +751,7 @@ impl SceneData {
             radius,
             missing_textures: scene_missing_textures,
         };
-        Ok((scene, material_settings))
+        Ok((scene, render_data))
     }
 }
 

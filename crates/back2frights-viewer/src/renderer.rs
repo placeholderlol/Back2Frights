@@ -26,7 +26,7 @@ use crate::{
         AddressMode, CullMode, DepthTest, DiagnosticMode, FilterMode, MaterialMode,
         MaterialSettings, MaterialState, SamplerSettings,
     },
-    scene::{GpuVertex, SceneBatch, SceneData, SceneTexture},
+    scene::{GpuVertex, LevelLoadStats, SceneBatch, SceneData, SceneProvenance, SceneTexture},
 };
 
 pub const DEFAULT_WIDTH: u32 = 1024;
@@ -59,10 +59,12 @@ struct MaterialUniforms {
     cutout_threshold: f32,
     discard_zero_alpha: u32,
     lighting: u32,
+    missing_texture: u32,
+    _padding: [u32; 3],
 }
 
 impl MaterialUniforms {
-    fn new(diffuse_color: [f32; 4], state: MaterialState) -> Self {
+    fn new(diffuse_color: [f32; 4], state: MaterialState, missing_texture: bool) -> Self {
         // These IDs match the constants in shader.wgsl.
         let (mode, cutout_threshold) = match state.mode {
             MaterialMode::Legacy => (0, 0.25),
@@ -75,11 +77,11 @@ impl MaterialUniforms {
                 };
                 (2, threshold)
             }
-            MaterialMode::AlphaBlend
-            | MaterialMode::Additive
-            | MaterialMode::Premultiplied
-            | MaterialMode::Multiply
-            | MaterialMode::ReverseSubtract => (3, 0.0),
+            MaterialMode::AlphaBlend => (3, 0.0),
+            MaterialMode::Additive => (4, 0.0),
+            MaterialMode::Premultiplied => (5, 0.0),
+            MaterialMode::Multiply => (6, 0.0),
+            MaterialMode::ReverseSubtract => (7, 0.0),
         };
         Self {
             diffuse_color,
@@ -87,6 +89,8 @@ impl MaterialUniforms {
             cutout_threshold,
             discard_zero_alpha: u32::from(state.discard_zero_alpha),
             lighting: state.lighting as u32,
+            missing_texture: u32::from(missing_texture),
+            _padding: [0; 3],
         }
     }
 }
@@ -607,7 +611,7 @@ impl PipelineKey {
 struct MaterialBindingKey {
     texture_index: Option<usize>,
     sampler: SamplerSettings,
-    uniform_bits: [u32; 8],
+    uniform_bits: [u32; 12],
 }
 
 #[derive(Default)]
@@ -625,6 +629,8 @@ struct GpuRenderer {
     frame_bind_group: wgpu::BindGroup,
     batches: Vec<GpuBatch>,
     draw_queues: BTreeMap<i32, DrawQueue>,
+    uploaded_textures: usize,
+    texture_bytes: usize,
 }
 
 impl GpuRenderer {
@@ -794,12 +800,9 @@ impl GpuRenderer {
             },
         );
 
-        let texture_views: Vec<wgpu::TextureView> = scene
-            .textures
-            .iter()
-            .map(|tex| upload_texture(&device, &queue, tex))
-            .collect();
-
+        let mut texture_views = vec![None; scene.textures.len()];
+        let mut uploaded_textures = 0;
+        let mut texture_bytes = 4;
         let mut pipelines = HashMap::new();
         let mut samplers = HashMap::new();
         let mut material_keys = HashMap::new();
@@ -830,11 +833,14 @@ impl GpuRenderer {
                     .entry(pipeline)
                     .or_insert_with(|| make_pipeline(pipeline));
 
-                let material_uniform = MaterialUniforms::new(batch.diffuse_color, state);
+                let texture_index = batch
+                    .texture_index
+                    .filter(|&index| index < texture_views.len());
+                let missing_texture = texture_index.is_none() && batch.texture_stem.is_some();
+                let material_uniform =
+                    MaterialUniforms::new(batch.diffuse_color, state, missing_texture);
                 let key = MaterialBindingKey {
-                    texture_index: batch
-                        .texture_index
-                        .filter(|&index| index < texture_views.len()),
+                    texture_index,
                     sampler: state.sampler,
                     uniform_bits: bytemuck::cast(material_uniform),
                 };
@@ -845,9 +851,15 @@ impl GpuRenderer {
                             contents: bytemuck::bytes_of(&material_uniform),
                             usage: wgpu::BufferUsages::UNIFORM,
                         });
-                    let texture = key
-                        .texture_index
-                        .map_or(&fallback_view, |index| &texture_views[index]);
+                    let texture = match key.texture_index {
+                        Some(index) => texture_views[index].get_or_insert_with(|| {
+                            let decoded = &scene.textures[index];
+                            uploaded_textures += 1;
+                            texture_bytes += decoded.mips.iter().map(Vec::len).sum::<usize>();
+                            upload_texture(&device, &queue, decoded)
+                        }),
+                        None => &fallback_view,
+                    };
                     let sampler = samplers
                         .entry(key.sampler)
                         .or_insert_with(|| make_sampler(&device, key.sampler));
@@ -903,6 +915,8 @@ impl GpuRenderer {
             frame_bind_group,
             batches,
             draw_queues,
+            uploaded_textures,
+            texture_bytes,
         }
     }
 
@@ -1102,6 +1116,10 @@ pub fn render_offscreen_with_camera(
 pub struct RenderStats {
     pub pipeline_count: usize,
     pub material_binding_count: usize,
+    /// Referenced scene textures uploaded, excluding the 1×1 fallback.
+    pub uploaded_textures: usize,
+    /// RGBA8 mip payload bytes uploaded, including the 4-byte fallback.
+    pub texture_bytes: usize,
 }
 
 /// Render offscreen and report the number of distinct pipelines and material bindings used.
@@ -1221,6 +1239,8 @@ pub fn render_offscreen_with_stats(
         RenderStats {
             pipeline_count: renderer.pipeline_count(),
             material_binding_count: renderer.material_binding_count(),
+            uploaded_textures: renderer.uploaded_textures,
+            texture_bytes: renderer.texture_bytes,
         },
     ))
 }
@@ -1302,7 +1322,9 @@ pub struct WindowOptions {
     /// Continuously draw and report frame timings, scene counts, and camera pose.
     pub diagnostics: bool,
     pub materials: MaterialSettings,
+    pub provenance: SceneProvenance,
     pub diagnostic_mode: DiagnosticMode,
+    pub level_stats: Option<LevelLoadStats>,
 }
 
 /// Open an interactive native window with custom camera and diagnostic settings.
@@ -1325,6 +1347,7 @@ pub fn run_window_with_render_options(
             &app.scene.model_name,
             &app.camera,
             app.diagnostic_mode,
+            app.level_stats,
         );
     }
     if let Some(err) = app.fatal_error {
@@ -1430,6 +1453,7 @@ impl WindowDiagnostics {
         name: &str,
         camera: &Camera,
         diagnostic: DiagnosticMode,
+        level_stats: Option<&LevelLoadStats>,
     ) {
         let Some(report) = self.timing.take_report() else {
             return;
@@ -1453,8 +1477,16 @@ impl WindowDiagnostics {
         let (width, height) = (state.config.width, state.config.height);
         let pipelines = state.renderer.pipeline_count();
         let material_bindings = state.renderer.material_binding_count();
+        let uploaded = state.renderer.uploaded_textures;
+        let texture_bytes = state.renderer.texture_bytes;
+        let level = level_stats.map_or_else(String::new, |level| {
+            format!(
+                " regions={} placed_instances={}",
+                level.regions_loaded, level.placed_instances
+            )
+        });
         eprintln!(
-            "Viewer frames={} fps={fps} frame_ms={frame_ms} cpu_render_ms={:.2} view={diagnostic} viewport={width}x{height} draws={draws} triangles={triangles} vertices={vertices} textures={textures} pipelines={pipelines} material_bindings={material_bindings} camera={mode:?} eye=({x:.3},{y:.3},{z:.3}) yaw={yaw:.2} pitch={pitch:.2}",
+            "Viewer frames={} fps={fps} frame_ms={frame_ms} cpu_render_ms={:.2} view={diagnostic} viewport={width}x{height} draws={draws} triangles={triangles} vertices={vertices} textures={textures} uploaded_textures={uploaded} texture_bytes={texture_bytes} pipelines={pipelines} material_bindings={material_bindings}{level} camera={mode:?} eye=({x:.3},{y:.3},{z:.3}) yaw={yaw:.2} pitch={pitch:.2}",
             report.frames, report.render_ms
         );
         state.window.set_title(&format!(
@@ -1477,6 +1509,8 @@ struct ViewerApp<'options> {
     last_tick: Instant,
     diagnostics: Option<WindowDiagnostics>,
     materials: &'options MaterialSettings,
+    provenance: &'options SceneProvenance,
+    level_stats: Option<&'options LevelLoadStats>,
     diagnostic_mode: DiagnosticMode,
     state: Option<WindowState>,
     fatal_error: Option<ViewerError>,
@@ -1500,6 +1534,8 @@ impl<'options> ViewerApp<'options> {
             last_tick: Instant::now(),
             diagnostics,
             materials: &options.materials,
+            provenance: &options.provenance,
+            level_stats: options.level_stats.as_ref(),
             diagnostic_mode: options.diagnostic_mode,
             state: None,
             fatal_error: None,
@@ -1658,6 +1694,7 @@ impl<'options> ViewerApp<'options> {
                     &self.scene.model_name,
                     &self.camera,
                     self.diagnostic_mode,
+                    self.level_stats,
                 );
             }
         }
@@ -1691,18 +1728,7 @@ impl<'options> ViewerApp<'options> {
     }
 
     fn inspect_camera(&self) {
-        match self.camera.pick_center(&self.scene) {
-            Some(hit) => {
-                let material = self
-                    .materials
-                    .batch_overrides
-                    .get(&hit.batch_index)
-                    .copied()
-                    .unwrap_or_default();
-                eprintln!("Inspection {hit}, material {material:?}");
-            }
-            None => eprintln!("Inspection center ray missed scene geometry"),
-        }
+        print_center_inspection(&self.camera, &self.scene, self.materials, self.provenance);
     }
 
     fn window_title(&self) -> String {
@@ -1715,6 +1741,28 @@ impl<'options> ViewerApp<'options> {
                 self.diagnostic_mode.name()
             )
         }
+    }
+}
+
+/// Report the nearest geometric center-ray hit and its available original draw metadata.
+pub fn print_center_inspection(
+    camera: &Camera,
+    scene: &SceneData,
+    materials: &MaterialSettings,
+    provenance: &SceneProvenance,
+) {
+    let Some(hit) = camera.pick_center(scene) else {
+        eprintln!("Inspection center ray missed scene geometry");
+        return;
+    };
+    let material = materials
+        .batch_overrides
+        .get(&hit.batch_index)
+        .copied()
+        .unwrap_or_default();
+    eprintln!("Inspection {hit}, material {material:?}");
+    if let Some(source) = provenance.source(hit.batch_index, hit.triangle_index) {
+        eprintln!("Source {source}");
     }
 }
 
@@ -1785,6 +1833,14 @@ impl ApplicationHandler for ViewerApp<'_> {
                             KeyCode::Escape => event_loop.exit(),
                             KeyCode::KeyI if !event.repeat => self.inspect_camera(),
                             KeyCode::KeyP if !event.repeat => self.print_camera(),
+                            KeyCode::F3 if !event.repeat => {
+                                if self.diagnostics.take().is_none() {
+                                    self.diagnostics = Some(WindowDiagnostics::new(&self.scene));
+                                } else if let Some(state) = &self.state {
+                                    state.window.set_title(&self.window_title());
+                                }
+                                self.request_redraw();
+                            }
                             KeyCode::KeyV if !event.repeat => {
                                 self.diagnostic_mode = self.diagnostic_mode.next();
                                 if self.diagnostics.is_none()

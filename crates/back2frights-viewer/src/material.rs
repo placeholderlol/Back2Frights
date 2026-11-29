@@ -111,6 +111,11 @@ pub enum DiagnosticMode {
     Unlit = 1,
     Normals = 2,
     Batches = 3,
+    VertexColors = 4,
+    Uv = 5,
+    Depth = 6,
+    MissingTextures = 7,
+    Blend = 8,
 }
 
 impl DiagnosticMode {
@@ -121,6 +126,11 @@ impl DiagnosticMode {
             Self::Unlit => "unlit",
             Self::Normals => "normals",
             Self::Batches => "batches",
+            Self::VertexColors => "vertex-colors",
+            Self::Uv => "uv",
+            Self::Depth => "depth",
+            Self::MissingTextures => "missing-textures",
+            Self::Blend => "blend",
         }
     }
 
@@ -130,7 +140,12 @@ impl DiagnosticMode {
             Self::Lit => Self::Unlit,
             Self::Unlit => Self::Normals,
             Self::Normals => Self::Batches,
-            Self::Batches => Self::Lit,
+            Self::Batches => Self::VertexColors,
+            Self::VertexColors => Self::Uv,
+            Self::Uv => Self::Depth,
+            Self::Depth => Self::MissingTextures,
+            Self::MissingTextures => Self::Blend,
+            Self::Blend => Self::Lit,
         }
     }
 }

@@ -10,6 +10,8 @@ cargo run --locked --bin packfile -- list /path/to/pc/Packfile.dat --json
 
 The [reader guide](docs/packfile-cli.md) covers inspection, extraction and use from Rust, and [the native model viewer guide](docs/viewer.md) covers inspecting and rendering 3D models. The [format specification](docs/formats/pc-packfile.md) explains the underlying evidence. Track current work and open questions in [PROGRESS.md](PROGRESS.md).
 
+The model and level viewer now uses the PC archive's draw queues for cutout, transparency, additive effects, culling, and depth writes. Use its live diagnostics and the same camera flags for before-and-after captures. [Viewer controls and comparison commands](docs/viewer.md)
+
 ## Screenshots
 
 These renders were captured natively on GNU/Linux using `back2frights-viewer` (`wgpu` + Vulkan on AMD Radeon RX 6650 XT / RADV) from a user-supplied PC `Packfile.dat`, while original game files remain outside the repository. See [the native model viewer guide](docs/viewer.md) for usage details.

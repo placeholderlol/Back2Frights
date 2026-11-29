@@ -30,6 +30,7 @@ otherwise mirror asymmetric textures such as Scooby-Doo's `"SD"` collar tag.
 | `0x28` | u32 | Offset of the 8-byte attachment array |
 | `0x34` | u32 | Offset of the `i16` node parent index array |
 | `0x38` | u32 | Offset of the 64-byte row-major local bind-pose matrix array |
+| `0x40` | u32 | Scene linking field. A zero value selects spatial scene registration on the normal world path. |
 | `0x44` | u32 | Offset of the 28-byte material array |
 | `0x48` | u32 | Offset of the 56-byte embedded animation clip array |
 
@@ -73,7 +74,9 @@ record is 80 bytes (`0x50`) at `draw_off + i * 0x50`:
 | Offset | Type | Meaning |
 |---|---|---|
 | `0x00` | `[f32; 8]` | Bounds |
-| `0x20` | u32 | Flags (`flags & 1 != 0` indicates a skinned draw) |
+| `0x20` | u16 | Flags (`flags & 1 != 0` indicates a skinned draw) |
+| `0x22` | u16 | PC cull selector |
+| `0x24` | u16 | PC render queue override, or zero to use the model instance's default |
 | `0x26` | u16 | Batch count |
 | `0x3c` | u32 | Vertex declaration index |
 | `0x40` | u32 | Vertex/index buffer pair index |

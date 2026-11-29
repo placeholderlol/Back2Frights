@@ -145,6 +145,7 @@ pub struct DecodedVertex {
 /// Full parsed `RenderModelTemplate` resource.
 #[derive(Clone, Debug)]
 pub struct Model<'a> {
+    name: &'a [u8],
     mesh: MeshBuffers<'a>,
     scene_link_offset: u32,
     draws: Vec<DrawRecord<'a>>,
@@ -207,6 +208,7 @@ impl<'a> Model<'a> {
         )?;
 
         Ok(Self {
+            name: resource.name,
             mesh,
             scene_link_offset,
             draws,
@@ -219,6 +221,11 @@ impl<'a> Model<'a> {
 
     pub fn mesh(&self) -> &MeshBuffers<'a> {
         &self.mesh
+    }
+
+    /// Original resource identifier in the hunk.
+    pub fn name(&self) -> &'a [u8] {
+        self.name
     }
 
     /// Raw descriptor field at `+0x40`. A zero value makes normal world registration use

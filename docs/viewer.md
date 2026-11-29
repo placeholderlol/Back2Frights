@@ -81,6 +81,36 @@ cargo run --locked -p back2frights-viewer -- \
 
 Pass `--max-frames <N>` to exit automatically after `N` rendered frames (useful for smoke tests).
 
+### Rendering and diagnostics
+
+The default viewer maps each model draw's PC queue and cull selector to cached wgpu states. The geometry assembler keeps distinct states apart and preserves local bounds on blended draws for camera-depth sorting. The lighting on opaque geometry is still the viewer's preview lighting. Liquid animation, original fog and lights, and regional visibility are open.
+
+- `--legacy-materials` selects the former uniform cutout state and batching for comparisons.
+- `--view` selects `lit`, `unlit`, `normals`, `batches`, `vertex-colors`, `uv`, `depth`, `missing-textures`, or `blend`. Diagnostic colors retain the selected material's coverage and compositing.
+- `--diagnostics` or **F3** show live frame intervals, CPU render time, submitted draws and triangles, loaded region and placement counts, cached pipelines and material bindings, camera pose, and uploaded RGBA8 mip bytes. The texture byte estimate excludes driver allocation overhead.
+- **V** cycles the diagnostic views. **I** or `--inspect` picks the geometry along the center ray and reports its original draw, effect, technique, flags and queue when available. The CPU ray includes geometry the GPU may cull or discard.
+- **P** prints camera, viewport and view flags for reuse with the same scene selectors and optional `--screenshot`. Include `--legacy-materials` in the replay command when comparing the earlier renderer. Use `--orbit-target` and `--orbit-zoom` to reproduce custom Orbit framing.
+
+### E2_L1 comparison
+
+With the same archive and viewport, run each view twice and append `--legacy-materials` to the first invocation. Write the two captures to different paths.
+
+```sh
+cargo run --locked --release -p back2frights-viewer -- \
+  --packfile /path/to/pc/Packfile.dat \
+  --manifest E2_L1_LOAD_01 --extra-manifest E2_L1 --level \
+  --camera fly --eye 135.4,5.2,116.7 --yaw=-146 --pitch=-12 \
+  --width 1024 --height 768 --inspect --diagnostics --screenshot /tmp/street.png
+
+cargo run --locked --release -p back2frights-viewer -- \
+  --packfile /path/to/pc/Packfile.dat \
+  --manifest E2_L1_LOAD_02 --extra-manifest E2_L1 --level \
+  --camera fly --eye=-9,3.1,131.7 --yaw=90 --pitch=-10 \
+  --width 1024 --height 768 --inspect --diagnostics --screenshot /tmp/sewer.png
+```
+
+At the street viewpoint, the queue-5 lamp cone becomes translucent and the black rectangles around the pink glow sprites disappear. The all-regions preview can expose geometry across region boundaries. The comparison captures use the same viewer camera against the previous and current renderer. Original-game frame parity remains unverified.
+
 ### Controls
 
 - **`Tab`**: Toggle between `Orbit` and `FreeFly` camera modes without jumping the view

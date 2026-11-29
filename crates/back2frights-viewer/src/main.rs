@@ -5,11 +5,12 @@ use std::{path::PathBuf, time::Instant};
 use back2frights_viewer::{
     CameraMode, CameraOptions, DEFAULT_HEIGHT, DEFAULT_PITCH_DEG, DEFAULT_WIDTH, DEFAULT_YAW_DEG,
     HunkSelector, LevelLoadOptions, SceneData, SceneSource, list_sources_from_packfile,
-    material::{DiagnosticMode, MaterialSettings},
+    material::DiagnosticMode,
     renderer::{
-        Camera, OrbitOptions, SceneCounts, WindowOptions, render_offscreen_with_stats,
-        run_window_with_render_options,
+        Camera, OrbitOptions, SceneCounts, WindowOptions, print_center_inspection,
+        render_offscreen_with_stats, run_window_with_render_options,
     },
+    scene::SceneRenderData,
     write_png,
 };
 use clap::{ArgGroup, Parser, ValueEnum};
@@ -35,6 +36,11 @@ enum CliDiagnosticMode {
     Unlit,
     Normals,
     Batches,
+    VertexColors,
+    Uv,
+    Depth,
+    MissingTextures,
+    Blend,
 }
 
 impl From<CliDiagnosticMode> for DiagnosticMode {
@@ -44,6 +50,11 @@ impl From<CliDiagnosticMode> for DiagnosticMode {
             CliDiagnosticMode::Unlit => Self::Unlit,
             CliDiagnosticMode::Normals => Self::Normals,
             CliDiagnosticMode::Batches => Self::Batches,
+            CliDiagnosticMode::VertexColors => Self::VertexColors,
+            CliDiagnosticMode::Uv => Self::Uv,
+            CliDiagnosticMode::Depth => Self::Depth,
+            CliDiagnosticMode::MissingTextures => Self::MissingTextures,
+            CliDiagnosticMode::Blend => Self::Blend,
         }
     }
 }
@@ -154,6 +165,10 @@ struct Cli {
     /// Show measured FPS and render statistics, or report stats for an offscreen render
     #[arg(long)]
     diagnostics: bool,
+
+    /// Use the previous uniform material state and batching for visual comparison
+    #[arg(long)]
+    legacy_materials: bool,
 
     /// Initial render view
     #[arg(long, value_enum, default_value = "lit")]
@@ -278,20 +293,24 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    let scene = if cli.level {
-        let (scene, stats) = SceneData::from_level_packfile(
-            &cli.packfile,
-            &LevelLoadOptions {
-                primary,
-                extra,
-                locale: Some(cli.locale),
-                all_regions: cli.all_regions,
-            },
-        )?;
+    let (scene, render_data, level_stats) = if cli.level {
+        let options = LevelLoadOptions {
+            primary,
+            extra,
+            locale: Some(cli.locale),
+            all_regions: cli.all_regions,
+        };
+        let (scene, stats, render_data) = if cli.legacy_materials {
+            let (scene, stats) = SceneData::from_level_packfile(&cli.packfile, &options)?;
+            (scene, stats, SceneRenderData::default())
+        } else {
+            SceneData::from_level_packfile_with_states(&cli.packfile, &options)?
+        };
         eprintln!(
-            "Loaded level '{}' (hunks={}, region_models={}, placed_instances={}, unique_models={}, batches={}, textures={}, center={:?}, radius={:.3})",
+            "Loaded level '{}' (hunks={}, regions={}, region_models={}, placed_instances={}, unique_models={}, batches={}, textures={}, center={:?}, radius={:.3})",
             scene.model_name,
             stats.hunks_loaded,
+            stats.regions_loaded,
             stats.static_region_models,
             stats.placed_instances,
             stats.unique_models_used,
@@ -307,15 +326,27 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 stats.missing_models
             );
         }
-        scene
+        (scene, render_data, Some(stats))
     } else {
-        let scene = SceneData::from_sources_packfile(
-            &cli.packfile,
-            &primary,
-            &extra,
-            locale,
-            cli.model.as_deref(),
-        )?;
+        let model_name = cli.model.as_deref();
+        let (scene, render_data) = if cli.legacy_materials {
+            let scene = SceneData::from_sources_packfile(
+                &cli.packfile,
+                &primary,
+                &extra,
+                locale,
+                model_name,
+            )?;
+            (scene, SceneRenderData::default())
+        } else {
+            SceneData::from_sources_packfile_with_states(
+                &cli.packfile,
+                &primary,
+                &extra,
+                locale,
+                model_name,
+            )?
+        };
         eprintln!(
             "Loaded model '{}' ({} batches, {} textures, center={:?}, radius={:.3})",
             scene.model_name,
@@ -324,7 +355,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             scene.center,
             scene.radius
         );
-        scene
+        (scene, render_data, None)
     };
 
     if !scene.missing_textures.is_empty() {
@@ -335,21 +366,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let camera = Camera::from_options_with_orbit(&scene, &camera_options, &orbit);
-    let materials = MaterialSettings::default();
     let diagnostic_mode = DiagnosticMode::from(cli.view);
+    let SceneRenderData {
+        materials,
+        provenance,
+    } = render_data;
 
     if cli.inspect {
-        match camera.pick_center(&scene) {
-            Some(hit) => {
-                let material = materials
-                    .batch_overrides
-                    .get(&hit.batch_index)
-                    .copied()
-                    .unwrap_or_default();
-                eprintln!("Inspection {hit}, material {material:?}");
-            }
-            None => eprintln!("Inspection center ray missed scene geometry"),
-        }
+        print_center_inspection(&camera, &scene, &materials, &provenance);
     }
 
     if let Some(screenshot_path) = cli.screenshot {
@@ -370,11 +394,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 textures,
             } = SceneCounts::from_scene(&scene);
             eprintln!(
-                "Offscreen render_ms={:.2} view={} viewport={}x{} draws={draws} triangles={triangles} vertices={vertices} textures={textures} pipelines={} material_bindings={}",
+                "Offscreen render_ms={:.2} view={} viewport={}x{} draws={draws} triangles={triangles} vertices={vertices} textures={textures} uploaded_textures={} texture_bytes={} pipelines={} material_bindings={}",
                 started.elapsed().as_secs_f64() * 1_000.0,
                 diagnostic_mode.name(),
                 cli.width,
                 cli.height,
+                stats.uploaded_textures,
+                stats.texture_bytes,
                 stats.pipeline_count,
                 stats.material_binding_count,
             );
@@ -404,7 +430,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 max_frames: cli.max_frames,
                 diagnostics: cli.diagnostics,
                 materials,
+                provenance,
                 diagnostic_mode,
+                level_stats,
             },
         )?;
     }
