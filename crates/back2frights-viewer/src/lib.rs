@@ -5,6 +5,7 @@
 pub mod inspect;
 pub mod material;
 mod pc_material;
+pub mod regions;
 pub mod renderer;
 pub mod scene;
 
@@ -70,6 +71,9 @@ pub enum ViewerError {
 
     #[error("no static region terrain or placed models found in level scene")]
     NoRenderableLevel,
+
+    #[error("unknown region '{0}' (available regions: {1:?})")]
+    UnknownRegion(String, Vec<String>),
 
     #[error("model '{0}' not found in loaded hunk")]
     ModelNotFound(String),

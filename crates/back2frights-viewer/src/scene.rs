@@ -14,7 +14,12 @@ use back2frights_packfile::{
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat3, Mat4, Vec3, Vec4};
 
-use crate::{ViewerError, material::MaterialSettings, pc_material::PcDrawState};
+use crate::{
+    ViewerError,
+    material::MaterialSettings,
+    pc_material::PcDrawState,
+    regions::resolve_explicit_region_indices,
+};
 
 const MAX_HUNK_BYTES: usize = 128 * 1024 * 1024;
 
@@ -69,6 +74,8 @@ pub struct LevelLoadOptions {
     pub extra: Vec<SceneSource>,
     pub locale: Option<String>,
     pub all_regions: bool,
+    pub trigger_regions: bool,
+    pub regions: Vec<String>,
 }
 
 /// Summary counters returned when assembling a level scene.
@@ -406,23 +413,70 @@ impl SceneData {
         let scene_name = resolved.scene_name;
         let mut buffers = read_entries(&mut archive, &entries)?;
 
-        if options.all_regions {
-            let mut seen_entries: HashSet<usize> = entries.iter().copied().collect();
-            let region_stems = collect_level_region_stems(&buffers)?;
-            for stem in region_stems {
-                if let Ok(chain) = ManifestChain::resolve(&mut archive, &stem, locale) {
-                    aliases.extend(chain.aliases().iter().cloned());
-                    for hunk in chain.hunkfiles() {
-                        if seen_entries.insert(hunk.entry_index) {
-                            entries.push(hunk.entry_index);
-                            buffers.push(archive.read_entry(hunk.entry_index, MAX_HUNK_BYTES)?);
-                        }
-                    }
-                } else if let Ok(idx) = HunkSelector::Hunk(stem).resolve_index(&archive)
-                    && seen_entries.insert(idx)
-                {
-                    entries.push(idx);
-                    buffers.push(archive.read_entry(idx, MAX_HUNK_BYTES)?);
+        let mut seen_entries: HashSet<usize> = entries.iter().copied().collect();
+        let root_graph = extract_region_graph_from_buffers(&buffers)?;
+
+        if !options.regions.is_empty() {
+            if let Some(graph) = &root_graph {
+                let region_names: Vec<String> =
+                    graph.regions.iter().map(|r| r.filename.clone()).collect();
+                let target_indices = resolve_explicit_region_indices(
+                    &region_names,
+                    Some(graph),
+                    &options.regions,
+                )?;
+                for reg_idx in target_indices {
+                    let spec = &graph.regions[reg_idx];
+                    load_region_spec(
+                        &mut archive,
+                        spec,
+                        locale,
+                        &mut seen_entries,
+                        &mut entries,
+                        &mut aliases,
+                        &mut buffers,
+                    )?;
+                }
+            } else {
+                let stems = collect_level_region_stems(&buffers)?;
+                let target_indices = resolve_explicit_region_indices(&stems, None, &options.regions)?;
+                for reg_idx in target_indices {
+                    load_region_stem(
+                        &mut archive,
+                        &stems[reg_idx],
+                        locale,
+                        &mut seen_entries,
+                        &mut entries,
+                        &mut aliases,
+                        &mut buffers,
+                    )?;
+                }
+            }
+        } else if options.all_regions || options.trigger_regions {
+            if let Some(graph) = &root_graph {
+                for spec in &graph.regions {
+                    load_region_spec(
+                        &mut archive,
+                        spec,
+                        locale,
+                        &mut seen_entries,
+                        &mut entries,
+                        &mut aliases,
+                        &mut buffers,
+                    )?;
+                }
+            } else {
+                let region_stems = collect_level_region_stems(&buffers)?;
+                for stem in region_stems {
+                    load_region_stem(
+                        &mut archive,
+                        &stem,
+                        locale,
+                        &mut seen_entries,
+                        &mut entries,
+                        &mut aliases,
+                        &mut buffers,
+                    )?;
                 }
             }
         }
@@ -475,7 +529,27 @@ impl SceneData {
         apply_texture_aliases(&mut texture_map, aliases);
         apply_model_aliases(&mut model_map, aliases);
 
+        let region_graph = extract_region_graph_from_hunks(&parsed_hunks)?;
+        let region_names: Vec<String> = region_graph
+            .as_ref()
+            .map(|graph| graph.regions.iter().map(|r| r.filename.clone()).collect())
+            .unwrap_or_default();
+        let mut region_lookup: HashMap<String, usize> = HashMap::new();
+        if let Some(graph) = &region_graph {
+            for (idx, spec) in graph.regions.iter().enumerate() {
+                region_lookup
+                    .entry(spec.filename.to_ascii_lowercase())
+                    .or_insert(idx);
+                if let Some(placement_set) = &spec.placement_set_filename {
+                    region_lookup
+                        .entry(placement_set.to_ascii_lowercase())
+                        .or_insert(idx);
+                }
+            }
+        }
+
         let mut instances: Vec<ModelInstance<'_>> = Vec::new();
+        let mut instance_regions: Vec<Option<usize>> = Vec::new();
         let mut seen_region_models: HashSet<String> = HashSet::new();
         let mut loaded_regions = HashSet::new();
         let mut used_model_indices: HashSet<usize> = HashSet::new();
@@ -493,18 +567,32 @@ impl SceneData {
                 }
                 let placement = EntityPlacement::parse(&resource)?;
                 let placement_name = String::from_utf8_lossy(resource.name);
+                let region_index = region_lookup
+                    .get(&placement_name.to_ascii_lowercase())
+                    .copied();
 
-                for suffix in ["", "_skewing"] {
-                    let candidate = format!("{placement_name}{suffix}");
-                    let key = candidate.to_ascii_lowercase();
-                    if seen_region_models.insert(key.clone())
-                        && let Some(&model_idx) = model_map.get(&key)
-                        && !models[model_idx].1.draws().is_empty()
-                    {
-                        instances.push(ModelInstance::identity(&models[model_idx].1));
-                        loaded_regions.insert(placement_name.to_ascii_lowercase());
-                        used_model_indices.insert(model_idx);
-                        stats.static_region_models += 1;
+                let mut terrain_stems = vec![placement_name.as_ref()];
+                if let (Some(graph), Some(reg_idx)) = (&region_graph, region_index) {
+                    let spec = &graph.regions[reg_idx];
+                    terrain_stems.push(spec.filename.as_str());
+                    if let Some(pset) = spec.placement_set_filename.as_deref() {
+                        terrain_stems.push(pset);
+                    }
+                }
+                for base_stem in terrain_stems {
+                    for suffix in ["", "_skewing"] {
+                        let candidate = format!("{base_stem}{suffix}");
+                        let key = candidate.to_ascii_lowercase();
+                        if seen_region_models.insert(key.clone())
+                            && let Some(&model_idx) = model_map.get(&key)
+                            && !models[model_idx].1.draws().is_empty()
+                        {
+                            instances.push(ModelInstance::identity(&models[model_idx].1));
+                            instance_regions.push(region_index);
+                            loaded_regions.insert(placement_name.to_ascii_lowercase());
+                            used_model_indices.insert(model_idx);
+                            stats.static_region_models += 1;
+                        }
                     }
                 }
 
@@ -520,6 +608,7 @@ impl SceneData {
                             model: &models[model_idx].1,
                             world_transform,
                         });
+                        instance_regions.push(region_index);
                         used_model_indices.insert(model_idx);
                         stats.placed_instances += 1;
                     } else if missing_model_set.insert(key) {
@@ -536,14 +625,17 @@ impl SceneData {
         stats.unique_models_used = used_model_indices.len();
         stats.regions_loaded = loaded_regions.len();
         let mut missing_textures = HashSet::new();
-        let (scene, materials) = Self::build_model_instances(
+        let (mut scene, materials) = Self::build_model_instances_with_regions(
             scene_name,
             &instances,
+            Some(&instance_regions),
             textures,
             &texture_map,
             &mut missing_textures,
             use_pc_states,
         )?;
+        scene.region_graph = region_graph;
+        scene.region_names = region_names;
         Ok((scene, stats, materials))
     }
 
@@ -628,6 +720,26 @@ impl SceneData {
         missing_textures: &mut HashSet<String>,
         use_pc_states: bool,
     ) -> Result<(Self, SceneRenderData), ViewerError> {
+        Self::build_model_instances_with_regions(
+            scene_name,
+            instances,
+            None,
+            textures,
+            texture_map,
+            missing_textures,
+            use_pc_states,
+        )
+    }
+
+    fn build_model_instances_with_regions(
+        scene_name: String,
+        instances: &[ModelInstance<'_>],
+        instance_regions: Option<&[Option<usize>]>,
+        textures: Vec<SceneTexture>,
+        texture_map: &HashMap<String, usize>,
+        missing_textures: &mut HashSet<String>,
+        use_pc_states: bool,
+    ) -> Result<(Self, SceneRenderData), ViewerError> {
         let mut batches: Vec<SceneBatch> = Vec::new();
         let mut batch_lookup = HashMap::new();
         let mut render_data = SceneRenderData::default();
@@ -637,6 +749,9 @@ impl SceneData {
         let mut vertex_count = 0usize;
 
         for (instance_index, instance) in instances.iter().enumerate() {
+            let region_index = instance_regions
+                .and_then(|regions| regions.get(instance_index).copied())
+                .flatten();
             let xform = InstanceTransform::from_row_major(&instance.world_transform);
 
             for (draw_idx, draw) in instance.model.draws().iter().enumerate() {
@@ -717,7 +832,13 @@ impl SceneData {
                     } else {
                         None
                     };
-                    let merge_key = (texture_index, color_key, pc_state, missing_stem);
+                    let merge_key = (
+                        region_index,
+                        texture_index,
+                        color_key,
+                        pc_state,
+                        missing_stem,
+                    );
                     let existing = if can_merge {
                         batch_lookup.get(&merge_key).copied()
                     } else {
@@ -741,7 +862,7 @@ impl SceneData {
                             diffuse_color,
                             texture_index,
                             texture_stem: texture_stem.map(str::to_owned),
-                            region_index: None,
+                            region_index,
                         });
                         if use_pc_states {
                             render_data.provenance.batches.push(Vec::new());
@@ -947,6 +1068,113 @@ fn read_entries<R: std::io::Read + std::io::Seek>(
         buffers.push(archive.read_entry(idx, MAX_HUNK_BYTES)?);
     }
     Ok(buffers)
+}
+
+fn extract_region_graph_from_buffers(
+    hunk_buffers: &[Vec<u8>],
+) -> Result<Option<RegionGraph>, ViewerError> {
+    let mut parsed_hunks = Vec::with_capacity(hunk_buffers.len());
+    for bytes in hunk_buffers {
+        parsed_hunks.push(HunkFile::parse(bytes)?);
+    }
+    extract_region_graph_from_hunks(&parsed_hunks)
+}
+
+fn extract_region_graph_from_hunks(
+    parsed_hunks: &[HunkFile<'_>],
+) -> Result<Option<RegionGraph>, ViewerError> {
+    for hunk in parsed_hunks {
+        for resource in hunk.resources() {
+            let resource = resource?;
+            if resource.class != b"EntityPlacement" {
+                continue;
+            }
+            let placement = EntityPlacement::parse(&resource)?;
+            let is_root_level = placement
+                .entities()
+                .iter()
+                .any(|e| matches!(e.class_index, 111 | 125));
+            if is_root_level {
+                return Ok(Some(RegionGraph::from_placement(&placement)?));
+            }
+        }
+    }
+    for hunk in parsed_hunks {
+        for resource in hunk.resources() {
+            let resource = resource?;
+            if resource.class != b"EntityPlacement" {
+                continue;
+            }
+            let placement = EntityPlacement::parse(&resource)?;
+            if let Ok(graph) = RegionGraph::from_placement(&placement)
+                && !graph.regions.is_empty()
+            {
+                return Ok(Some(graph));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn load_region_spec<R: std::io::Read + std::io::Seek>(
+    archive: &mut Packfile<R>,
+    spec: &back2frights_packfile::assets::LevelRegionSpec,
+    locale: Option<&str>,
+    seen_entries: &mut HashSet<usize>,
+    entries: &mut Vec<usize>,
+    aliases: &mut Vec<(String, String)>,
+    buffers: &mut Vec<Vec<u8>>,
+) -> Result<(), ViewerError> {
+    let loaded = load_region_stem(
+        archive,
+        &spec.filename,
+        locale,
+        seen_entries,
+        entries,
+        aliases,
+        buffers,
+    )?;
+    if !loaded && let Some(pset) = spec.placement_set_filename.as_deref() {
+        load_region_stem(
+            archive,
+            pset,
+            locale,
+            seen_entries,
+            entries,
+            aliases,
+            buffers,
+        )?;
+    }
+    Ok(())
+}
+
+fn load_region_stem<R: std::io::Read + std::io::Seek>(
+    archive: &mut Packfile<R>,
+    stem: &str,
+    locale: Option<&str>,
+    seen_entries: &mut HashSet<usize>,
+    entries: &mut Vec<usize>,
+    aliases: &mut Vec<(String, String)>,
+    buffers: &mut Vec<Vec<u8>>,
+) -> Result<bool, ViewerError> {
+    if let Ok(chain) = ManifestChain::resolve(archive, stem, locale) {
+        aliases.extend(chain.aliases().iter().cloned());
+        for hunk in chain.hunkfiles() {
+            if seen_entries.insert(hunk.entry_index) {
+                entries.push(hunk.entry_index);
+                buffers.push(archive.read_entry(hunk.entry_index, MAX_HUNK_BYTES)?);
+            }
+        }
+        return Ok(true);
+    }
+    if let Ok(idx) = HunkSelector::Hunk(stem.to_owned()).resolve_index(archive) {
+        if seen_entries.insert(idx) {
+            entries.push(idx);
+            buffers.push(archive.read_entry(idx, MAX_HUNK_BYTES)?);
+        }
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 fn collect_level_region_stems(hunk_buffers: &[Vec<u8>]) -> Result<Vec<String>, ViewerError> {

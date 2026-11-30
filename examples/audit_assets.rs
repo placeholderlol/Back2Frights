@@ -2,7 +2,10 @@ use std::{collections::BTreeMap, error::Error, io};
 
 use back2frights_packfile::{
     Packfile,
-    assets::{AnimationClips, EntityPlacement, HunkFile, Manifest, MeshBuffers, Model, Texture2d},
+    assets::{
+        AnimationClips, EntityPlacement, HunkFile, Manifest, MeshBuffers, Model, RegionController,
+        RegionGraph, Texture2d,
+    },
 };
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -29,6 +32,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut entity_transforms = 0;
     let mut entity_model_refs = 0;
     let mut entity_links = 0;
+    let mut region_levels = 0;
+    let mut level_regions = 0;
+    let mut level_triggers = 0;
+    let mut trigger_region_links = 0;
     for entry in entries {
         let bytes = pack.read_entry(entry.index, 32 * 1024 * 1024)?;
         let format = match bytes.as_slice() {
@@ -87,6 +94,22 @@ fn main() -> Result<(), Box<dyn Error>> {
                                 }
                                 entity_model_refs += entity.model_stems().len();
                             }
+                            if placement
+                                .entities()
+                                .iter()
+                                .any(|e| matches!(e.class_index, 111 | 125))
+                            {
+                                let graph = RegionGraph::from_placement(&placement).map_err(|error| {
+                                    let name = String::from_utf8_lossy(resource.name);
+                                    io::Error::other(format!("entry {} {name}: {error}", entry.index))
+                                })?;
+                                region_levels += 1;
+                                level_regions += graph.regions.len();
+                                level_triggers += graph.triggers.len();
+                                trigger_region_links +=
+                                    graph.triggers.iter().map(|t| t.links.len()).sum::<usize>();
+                                let _ctrl = RegionController::new(graph);
+                            }
                         }
                         _ => (),
                     }
@@ -133,5 +156,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("entity transforms\t{entity_transforms}");
     println!("entity model refs\t{entity_model_refs}");
     println!("entity links\t{entity_links}");
+    println!("region levels\t{region_levels}");
+    println!("level regions\t{level_regions}");
+    println!("level triggers\t{level_triggers}");
+    println!("trigger-region links\t{trigger_region_links}");
     Ok(())
 }
