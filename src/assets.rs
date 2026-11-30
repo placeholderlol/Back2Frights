@@ -31,8 +31,8 @@ pub use graphics::{
 pub use hunk::{Chunk, HunkError, HunkFile, Resource, Resources};
 pub use lighting::{
     AngleFalloff, DirectionalLightZone, DistanceFalloff, DynamicLightSample, EvaluatedLighting,
-    FogMode, FogState, LevelLightingDefaults, LightPulseFunc, LightingError, PointLight,
-    SceneLighting, ShCoefficients, SpotLight,
+    FogMode, FogState, LevelDescriptorEntry, LevelLightingDefaults, LightPulseFunc, LightingError,
+    PointLight, SceneLighting, ShCoefficients, SpotLight,
 };
 pub use model::{
     Attachment, DecodedVertex, DrawBatch, DrawRecord, Material, MaterialParam, MaterialParamValue,
