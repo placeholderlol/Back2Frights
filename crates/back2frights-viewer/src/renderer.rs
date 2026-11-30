@@ -24,7 +24,7 @@ use crate::{
     inspect::{SceneHit, pick_scene},
     material::{
         AddressMode, CullMode, DepthTest, DiagnosticMode, FilterMode, MaterialMode,
-        MaterialSettings, MaterialState, SamplerSettings,
+        MaterialSettings, MaterialState, SamplerSettings, ShaderTechnique,
     },
     scene::{GpuVertex, LevelLoadStats, SceneBatch, SceneData, SceneProvenance, SceneTexture},
 };
@@ -48,19 +48,28 @@ struct FrameUniforms {
     view_proj: [[f32; 4]; 4],
     camera_pos: [f32; 4],
     diagnostic: u32,
-    _padding: [u32; 3],
+    time_sec: f32,
+    _padding: [u32; 2],
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct MaterialUniforms {
     diffuse_color: [f32; 4],
+    uv_anim: [f32; 4],
+    specular_params: [f32; 4],
     mode: u32,
     cutout_threshold: f32,
     discard_zero_alpha: u32,
     lighting: u32,
     missing_texture: u32,
-    _padding: [u32; 3],
+    shader_kind: u32,
+    reflectivity: f32,
+    _padding: u32,
+}
+
+fn sanitize_f32(value: f32, fallback: f32) -> f32 {
+    if value.is_finite() { value } else { fallback }
 }
 
 impl MaterialUniforms {
@@ -83,14 +92,37 @@ impl MaterialUniforms {
             MaterialMode::Multiply => (6, 0.0),
             MaterialMode::ReverseSubtract => (7, 0.0),
         };
+        let uv_anim = [
+            sanitize_f32(state.uv_scroll[0], 0.0),
+            sanitize_f32(state.uv_scroll[1], 0.0),
+            sanitize_f32(state.uv_step[0], 0.0).max(0.0),
+            sanitize_f32(state.uv_step[1], 0.0).max(0.0),
+        ];
+        let specular_params = [
+            sanitize_f32(state.specular_color[0], 1.0),
+            sanitize_f32(state.specular_color[1], 1.0),
+            sanitize_f32(state.specular_color[2], 1.0),
+            (sanitize_f32(state.specular_power, 3.0) * 4.0).max(0.0),
+        ];
+        let shader_kind = match state.shader {
+            ShaderTechnique::Standard => 0,
+            ShaderTechnique::UvAnim => 1,
+            ShaderTechnique::Sky => 2,
+            ShaderTechnique::Specular => 3,
+            ShaderTechnique::WaterWii => 4,
+        };
         Self {
             diffuse_color,
+            uv_anim,
+            specular_params,
             mode,
             cutout_threshold,
             discard_zero_alpha: u32::from(state.discard_zero_alpha),
             lighting: state.lighting as u32,
             missing_texture: u32::from(missing_texture),
-            _padding: [0; 3],
+            shader_kind,
+            reflectivity: sanitize_f32(state.reflectivity, 0.4),
+            _padding: 0,
         }
     }
 }
@@ -477,7 +509,8 @@ impl Camera {
             view_proj: view_proj.to_cols_array_2d(),
             camera_pos: [eye.x, eye.y, eye.z, 1.0],
             diagnostic: DiagnosticMode::Lit as u32,
-            _padding: [0; 3],
+            time_sec: 0.0,
+            _padding: [0; 2],
         }
     }
 
@@ -610,8 +643,9 @@ impl PipelineKey {
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 struct MaterialBindingKey {
     texture_index: Option<usize>,
+    secondary_texture_index: Option<usize>,
     sampler: SamplerSettings,
-    uniform_bits: [u32; 12],
+    uniform_bits: [u32; 20],
 }
 
 #[derive(Default)]
@@ -631,6 +665,7 @@ struct GpuRenderer {
     draw_queues: BTreeMap<i32, DrawQueue>,
     uploaded_textures: usize,
     texture_bytes: usize,
+    has_animated_materials: bool,
 }
 
 impl GpuRenderer {
@@ -667,7 +702,7 @@ impl GpuRenderer {
                 entries: &[
                     wgpu::BindGroupLayoutEntry {
                         binding: 0,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                         ty: wgpu::BindingType::Buffer {
                             ty: wgpu::BufferBindingType::Uniform,
                             has_dynamic_offset: false,
@@ -689,6 +724,16 @@ impl GpuRenderer {
                         binding: 2,
                         visibility: wgpu::ShaderStages::FRAGMENT,
                         ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
                         count: None,
                     },
                 ],
@@ -773,7 +818,8 @@ impl GpuRenderer {
             view_proj: Mat4::IDENTITY.to_cols_array_2d(),
             camera_pos: [0.0, 0.0, 1.0, 1.0],
             diagnostic: DiagnosticMode::Lit as u32,
-            _padding: [0; 3],
+            time_sec: 0.0,
+            _padding: [0; 2],
         };
         let frame_uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("frame-uniform-buffer"),
@@ -808,6 +854,7 @@ impl GpuRenderer {
         let mut material_keys = HashMap::new();
         let mut material_bindings = Vec::new();
         let mut draw_queues = BTreeMap::<i32, DrawQueue>::new();
+        let mut has_animated_materials = false;
         let batches = scene
             .batches
             .iter()
@@ -828,6 +875,7 @@ impl GpuRenderer {
                     .get(&idx)
                     .copied()
                     .unwrap_or_default();
+                has_animated_materials |= state.is_animated();
                 let pipeline = PipelineKey::new(state);
                 pipelines
                     .entry(pipeline)
@@ -836,11 +884,15 @@ impl GpuRenderer {
                 let texture_index = batch
                     .texture_index
                     .filter(|&index| index < texture_views.len());
+                let secondary_texture_index = state
+                    .secondary_texture_index
+                    .filter(|&index| index < texture_views.len());
                 let missing_texture = texture_index.is_none() && batch.texture_stem.is_some();
                 let material_uniform =
                     MaterialUniforms::new(batch.diffuse_color, state, missing_texture);
                 let key = MaterialBindingKey {
                     texture_index,
+                    secondary_texture_index,
                     sampler: state.sampler,
                     uniform_bits: bytemuck::cast(material_uniform),
                 };
@@ -851,15 +903,25 @@ impl GpuRenderer {
                             contents: bytemuck::bytes_of(&material_uniform),
                             usage: wgpu::BufferUsages::UNIFORM,
                         });
-                    let texture = match key.texture_index {
-                        Some(index) => texture_views[index].get_or_insert_with(|| {
-                            let decoded = &scene.textures[index];
+                    for tex_idx in [key.texture_index, key.secondary_texture_index]
+                        .into_iter()
+                        .flatten()
+                    {
+                        if texture_views[tex_idx].is_none() {
+                            let decoded = &scene.textures[tex_idx];
                             uploaded_textures += 1;
                             texture_bytes += decoded.mips.iter().map(Vec::len).sum::<usize>();
-                            upload_texture(&device, &queue, decoded)
-                        }),
-                        None => &fallback_view,
-                    };
+                            texture_views[tex_idx] = Some(upload_texture(&device, &queue, decoded));
+                        }
+                    }
+                    let texture = key
+                        .texture_index
+                        .and_then(|idx| texture_views[idx].as_ref())
+                        .unwrap_or(&fallback_view);
+                    let secondary_texture = key
+                        .secondary_texture_index
+                        .and_then(|idx| texture_views[idx].as_ref())
+                        .unwrap_or(&fallback_view);
                     let sampler = samplers
                         .entry(key.sampler)
                         .or_insert_with(|| make_sampler(&device, key.sampler));
@@ -878,6 +940,10 @@ impl GpuRenderer {
                             wgpu::BindGroupEntry {
                                 binding: 2,
                                 resource: wgpu::BindingResource::Sampler(sampler),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: wgpu::BindingResource::TextureView(secondary_texture),
                             },
                         ],
                     });
@@ -917,6 +983,7 @@ impl GpuRenderer {
             draw_queues,
             uploaded_textures,
             texture_bytes,
+            has_animated_materials,
         }
     }
 
@@ -928,6 +995,7 @@ impl GpuRenderer {
         self.material_bindings.len()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn encode_with_options(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
@@ -936,6 +1004,7 @@ impl GpuRenderer {
         camera: &Camera,
         [width, height]: [u32; 2],
         diagnostic: DiagnosticMode,
+        time_sec: f32,
     ) {
         let forward = camera.forward();
         let eye = camera.eye();
@@ -950,6 +1019,7 @@ impl GpuRenderer {
 
         let mut uniforms = camera.uniforms(width, height);
         uniforms.diagnostic = diagnostic as u32;
+        uniforms.time_sec = if time_sec.is_finite() { time_sec } else { 0.0 };
         self.encode_pass(encoder, color_view, depth_view, &uniforms);
     }
 
@@ -1131,6 +1201,19 @@ pub fn render_offscreen_with_stats(
     materials: &MaterialSettings,
     diagnostic: DiagnosticMode,
 ) -> Result<(Vec<u8>, RenderStats), ViewerError> {
+    render_offscreen_with_stats_at_time(scene, width, height, camera, materials, diagnostic, 0.0)
+}
+
+/// Render offscreen at a specific animation `time_sec` and report resource counts.
+pub fn render_offscreen_with_stats_at_time(
+    scene: &SceneData,
+    width: u32,
+    height: u32,
+    camera: &Camera,
+    materials: &MaterialSettings,
+    diagnostic: DiagnosticMode,
+    time_sec: f32,
+) -> Result<(Vec<u8>, RenderStats), ViewerError> {
     if width == 0 || height == 0 {
         return Err(ViewerError::InvalidDimensions { width, height });
     }
@@ -1191,6 +1274,7 @@ pub fn render_offscreen_with_stats(
         camera,
         [width, height],
         diagnostic,
+        time_sec,
     );
     encoder.copy_texture_to_buffer(
         wgpu::TexelCopyTextureInfo {
@@ -1325,6 +1409,7 @@ pub struct WindowOptions {
     pub provenance: SceneProvenance,
     pub diagnostic_mode: DiagnosticMode,
     pub level_stats: Option<LevelLoadStats>,
+    pub time_sec: f32,
 }
 
 /// Open an interactive native window with custom camera and diagnostic settings.
@@ -1512,6 +1597,7 @@ struct ViewerApp<'options> {
     provenance: &'options SceneProvenance,
     level_stats: Option<&'options LevelLoadStats>,
     diagnostic_mode: DiagnosticMode,
+    elapsed_time: f32,
     state: Option<WindowState>,
     fatal_error: Option<ViewerError>,
 }
@@ -1537,6 +1623,11 @@ impl<'options> ViewerApp<'options> {
             provenance: &options.provenance,
             level_stats: options.level_stats.as_ref(),
             diagnostic_mode: options.diagnostic_mode,
+            elapsed_time: if options.time_sec.is_finite() {
+                options.time_sec
+            } else {
+                0.0
+            },
             state: None,
             fatal_error: None,
         }
@@ -1632,6 +1723,7 @@ impl<'options> ViewerApp<'options> {
         let now = Instant::now();
         let dt = now.duration_since(self.last_tick).as_secs_f32().min(0.1);
         self.last_tick = now;
+        self.elapsed_time += dt;
         match self.camera.mode() {
             CameraMode::Orbit if self.camera.turntable => {
                 self.camera.yaw_deg = (self.camera.yaw_deg + dt * 45.0) % 360.0;
@@ -1682,6 +1774,7 @@ impl<'options> ViewerApp<'options> {
             &self.camera,
             [state.config.width, state.config.height],
             self.diagnostic_mode,
+            self.elapsed_time,
         );
         state.renderer.queue.submit(Some(encoder.finish()));
         output.present();
@@ -1709,7 +1802,11 @@ impl<'options> ViewerApp<'options> {
             CameraMode::Orbit => self.camera.turntable,
             CameraMode::FreeFly => has_free_fly_movement_key(&self.held_keys),
         };
-        if keep_animating || self.max_frames.is_some() || self.diagnostics.is_some() {
+        if keep_animating
+            || state.renderer.has_animated_materials
+            || self.max_frames.is_some()
+            || self.diagnostics.is_some()
+        {
             state.window.request_redraw();
         }
     }

@@ -8,7 +8,7 @@ use back2frights_viewer::{
     material::DiagnosticMode,
     renderer::{
         Camera, OrbitOptions, SceneCounts, WindowOptions, print_center_inspection,
-        render_offscreen_with_stats, run_window_with_render_options,
+        render_offscreen_with_stats_at_time, run_window_with_render_options,
     },
     scene::SceneRenderData,
     write_png,
@@ -177,6 +177,10 @@ struct Cli {
     /// Print the closest geometry hit along the initial camera's center ray
     #[arg(long)]
     inspect: bool,
+
+    /// Shader animation time in seconds (also sets the starting time for live windows)
+    #[arg(long, default_value_t = 0.0, value_parser = parse_finite_f32)]
+    time: f32,
 }
 
 impl Cli {
@@ -232,6 +236,14 @@ fn parse_orbit_zoom(raw: &str) -> Result<f32, String> {
         return Err("orbit zoom must be between 0.15 and 8".into());
     }
     Ok(zoom)
+}
+
+fn parse_finite_f32(raw: &str) -> Result<f32, String> {
+    let val: f32 = raw.parse().map_err(|err| format!("invalid float: {err}"))?;
+    if !val.is_finite() {
+        return Err(format!("non-finite time `{raw}`"));
+    }
+    Ok(val)
 }
 
 fn main() {
@@ -378,13 +390,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     if let Some(screenshot_path) = cli.screenshot {
         let started = cli.diagnostics.then(Instant::now);
-        let (rgba, stats) = render_offscreen_with_stats(
+        let (rgba, stats) = render_offscreen_with_stats_at_time(
             &scene,
             cli.width,
             cli.height,
             &camera,
             &materials,
             diagnostic_mode,
+            cli.time,
         )?;
         if let Some(started) = started {
             let SceneCounts {
@@ -404,8 +417,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 stats.pipeline_count,
                 stats.material_binding_count,
             );
+            let time_flag = if cli.time != 0.0 {
+                format!(" --time={}", cli.time)
+            } else {
+                String::new()
+            };
             eprintln!(
-                "Camera arguments {} --width={} --height={} --view={}",
+                "Camera arguments {} --width={} --height={} --view={}{time_flag}",
                 camera.reproduction_args(),
                 cli.width,
                 cli.height,
@@ -433,6 +451,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 provenance,
                 diagnostic_mode,
                 level_stats,
+                time_sec: cli.time,
             },
         )?;
     }

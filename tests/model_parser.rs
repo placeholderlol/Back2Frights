@@ -197,10 +197,10 @@ impl SyntheticBuilder {
         write_u32(&mut d, 0x18a + 8, 0x1ba);
         write_u16(&mut d, 0x18a + 12, 2);
         write_u16(&mut d, 0x18a + 14, 3);
-        // Param 2: blendMode (kind 1, reg 1) -> Raw(7)
+        // Param 2: blendMode (kind 3, reg 1) -> Raw(7)
         write_u32(&mut d, 0x19a, p_mode);
         write_u32(&mut d, 0x19a + 8, 7);
-        write_u16(&mut d, 0x19a + 12, 1);
+        write_u16(&mut d, 0x19a + 12, 3);
         write_u16(&mut d, 0x19a + 14, 1);
         // Param 3 (mat 1): specTex (kind 0, reg 0) -> tex_spec (no extensionless fallback test, has .dds)
         write_u32(&mut d, 0x1aa, p_spec);
@@ -623,5 +623,66 @@ fn rejects_out_of_range_palette_index_during_vertex_decode() {
     assert_eq!(
         model.decode_batch_vertices(1, 0).unwrap_err(),
         GraphicsError::MeshData(1)
+    );
+}
+
+#[test]
+fn parses_scalar_float_material_params_and_dynamic_lighting_flag() {
+    let (_, mut b) = SyntheticBuilder::new_rigid_and_skinned();
+    // Append extra parameter table for Material 0 with kind == 1 (non-null and null) and kind == 0
+    let p_spec_pow = push_cstr(&mut b.d, "specularPower");
+    let p_time = push_cstr(&mut b.d, "fTime:TIME");
+    let p_gloss = push_cstr(&mut b.d, "glossTex");
+    let p_scroll = push_cstr(&mut b.d, "scrollUV");
+    let tex_gloss = push_cstr(&mut b.d, "coat_gloss.tga");
+    let float_off = b.d.len() as u32;
+    b.d.extend_from_slice(&3.5_f32.to_le_bytes());
+    let vec4_off = b.d.len() as u32;
+    for v in [0.25_f32, -0.5, 0.0, 0.0] {
+        b.d.extend_from_slice(&v.to_le_bytes());
+    }
+
+    let param_off = b.d.len() as u32;
+    b.d.resize(b.d.len() + 4 * 16, 0);
+    // specularPower (kind=1, val_or_off=float_off)
+    write_u32(&mut b.d, param_off as usize, p_spec_pow);
+    write_u32(&mut b.d, param_off as usize + 8, float_off);
+    write_u16(&mut b.d, param_off as usize + 12, 1);
+    // fTime:TIME (kind=1, val_or_off=0)
+    write_u32(&mut b.d, param_off as usize + 16, p_time);
+    write_u32(&mut b.d, param_off as usize + 24, 0);
+    write_u16(&mut b.d, param_off as usize + 28, 1);
+    // glossTex (kind=0)
+    write_u32(&mut b.d, param_off as usize + 32, p_gloss);
+    write_u32(&mut b.d, param_off as usize + 40, tex_gloss);
+    write_u16(&mut b.d, param_off as usize + 44, 0);
+    // scrollUV (kind=2)
+    write_u32(&mut b.d, param_off as usize + 48, p_scroll);
+    write_u32(&mut b.d, param_off as usize + 56, vec4_off);
+    write_u16(&mut b.d, param_off as usize + 60, 2);
+
+    // Point Material 0 to the new param table and mark Draw 0 with flags & 0x400
+    write_u32(&mut b.d, 0x142 + 0x14, 4);
+    write_u32(&mut b.d, 0x142 + 0x18, param_off);
+    write_u32(&mut b.d, 0x1da + 0x20, 0x0400 | (2 << 16));
+
+    let bytes = SyntheticBuilder::build_hunk(&b.d);
+    let model = parse_model(&bytes).unwrap();
+    let m0 = &model.materials()[0];
+    assert_eq!(m0.params[0].value, MaterialParamValue::Float(Some(3.5)));
+    assert_eq!(m0.params[1].value, MaterialParamValue::Float(None));
+    assert_eq!(m0.float_param("specularPower"), Some(3.5));
+    assert_eq!(m0.float_param("fTime:TIME"), None);
+    assert_eq!(m0.texture_stem("glossTex"), Some("coat_gloss"));
+    assert_eq!(m0.float4_param("scrollUV"), Some([0.25, -0.5, 0.0, 0.0]));
+    assert!(model.draws()[0].is_dynamically_lit());
+    assert!(!model.draws()[1].is_dynamically_lit());
+
+    // Out-of-bounds kind == 1 float offset must be rejected
+    let bad_off = (b.d.len() - 2) as u32;
+    write_u32(&mut b.d, param_off as usize + 8, bad_off);
+    assert_eq!(
+        parse_model(&SyntheticBuilder::build_hunk(&b.d)).unwrap_err(),
+        GraphicsError::MeshDescriptor
     );
 }

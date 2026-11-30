@@ -78,8 +78,20 @@ pub enum MaterialLighting {
     Unlit = 1,
 }
 
+/// Shader technique mapped from PC `.fxo` effects to the viewer's WGSL shaders.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+#[repr(u32)]
+pub enum ShaderTechnique {
+    #[default]
+    Standard = 0,
+    UvAnim = 1,
+    Sky = 2,
+    Specular = 3,
+    WaterWii = 4,
+}
+
 /// Pipeline and shading settings for a single draw batch.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MaterialState {
     pub mode: MaterialMode,
     pub cull: CullMode,
@@ -92,6 +104,48 @@ pub struct MaterialState {
     pub discard_zero_alpha: bool,
     /// Draw lower values first. Within a queue, draw solid batches first and blended batches back to front.
     pub render_order: i32,
+    pub shader: ShaderTechnique,
+    pub uv_scroll: [f32; 2],
+    pub uv_step: [f32; 2],
+    pub specular_color: [f32; 3],
+    pub specular_power: f32,
+    pub reflectivity: f32,
+    pub secondary_texture_index: Option<usize>,
+}
+
+impl Default for MaterialState {
+    fn default() -> Self {
+        Self {
+            mode: MaterialMode::default(),
+            cull: CullMode::default(),
+            sampler: SamplerSettings::default(),
+            lighting: MaterialLighting::default(),
+            depth_test: DepthTest::default(),
+            depth_write: None,
+            discard_zero_alpha: false,
+            render_order: 0,
+            shader: ShaderTechnique::Standard,
+            uv_scroll: [0.0, 0.0],
+            uv_step: [0.0, 0.0],
+            specular_color: [1.0, 1.0, 1.0],
+            specular_power: 3.0,
+            reflectivity: 0.4,
+            secondary_texture_index: None,
+        }
+    }
+}
+
+impl MaterialState {
+    /// Whether this material's shader produces time-varying vertex or UV output.
+    pub fn is_animated(&self) -> bool {
+        match self.shader {
+            ShaderTechnique::WaterWii => true,
+            ShaderTechnique::UvAnim | ShaderTechnique::Sky => {
+                self.uv_scroll[0] != 0.0 || self.uv_scroll[1] != 0.0
+            }
+            ShaderTechnique::Standard | ShaderTechnique::Specular => false,
+        }
+    }
 }
 
 /// Material overrides keyed by zero-based index in `SceneData::batches`.

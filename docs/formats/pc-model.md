@@ -74,7 +74,7 @@ record is 80 bytes (`0x50`) at `draw_off + i * 0x50`:
 | Offset | Type | Meaning |
 |---|---|---|
 | `0x00` | `[f32; 8]` | Bounds |
-| `0x20` | u16 | Flags (`flags & 1 != 0` indicates a skinned draw) |
+| `0x20` | u16 | Flags (`flags & 1 != 0` indicates a skinned draw; `flags & 0x0400 != 0` selects dynamically lit `_lit` techniques) |
 | `0x22` | u16 | PC cull selector |
 | `0x24` | u16 | PC render queue override, or zero to use the model instance's default |
 | `0x26` | u16 | Batch count |
@@ -117,13 +117,13 @@ Each 16-byte `MaterialParam` stores:
 |---|---|---|
 | `0x00` | u32 | C-string offset of parameter name |
 | `0x08` | u32 | Value or descriptor-relative offset (`val_or_off`) |
-| `0x0c` | u16 | Parameter kind (`0` = texture C-string offset or `0`, `2` = `[f32; 4]` offset, other = raw `u32`) |
+| `0x0c` | u16 | Parameter kind (`0` = texture C-string offset or `0`, `1` = `f32` offset or `0` for runtime semantics, `2` = `[f32; 4]` offset, other = raw `u32`) |
 | `0x0e` | u16 | Shader constant register |
 
-Material helpers `diffuse_texture_stem` (matching `0x46aad0` by stripping from
+Material helpers `texture_stem`, `diffuse_texture_stem` (matching `0x46aad0` by stripping from
 the final `.` onward, preferring `"diffuseTex"` and falling back to the first
-texture parameter) and `diffuse_color` (reading `"diffuseColour"`, defaulting to
-`[1.0, 1.0, 1.0, 1.0]`) are exposed on `Material`.
+texture parameter), `float_param`, `float4_param`, and `diffuse_color` (reading `"diffuseColour"`, defaulting to
+`[1.0, 1.0, 1.0, 1.0]`) are exposed on `Material`. [PC shader and parameter bindings](../research/pc-shaders.md)
 
 ## Skinning headers and palettes
 
