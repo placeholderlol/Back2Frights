@@ -1,0 +1,45 @@
+# PC Compiled Shaders and Material Parameters
+
+This note documents the compiled Direct3D 9 `.fxo` effects and runtime material parameter bindings for the reference PC [source archive](README.md) and `Scooby.exe` (`a6bfd3adbe6bf6cac124f5c1d5b858592849d0090afd973abd05ae48075a56d6`). [Render queues and draw states](pc-render-states.md) · [Model layout](../formats/pc-model.md)
+
+## Archive `.fxo` inventory and model shader usage
+
+The packfile stores 13 unique compiled D3DX9 `.fxo` effect blobs (`0xfeff0901` header), each repeated 27 times across the directory and matching the loose `pc/shaders/*.fxo` files by both SHA-256 and 32-bit FNV-1a path hash. Auditing all 6,604 `RenderModelTemplate` resources (17,153 materials, 51,085 draws) shows that 8 of those 13 effects are referenced by model materials:
+
+| Effect | Materials | Preserved techniques / variants | Primary inputs & behavior |
+|---|---:|---|---|
+| `diffuse` | 10,687 | `rigidmesh`, `rigid_skin`, `smooth_skin_1..2`, `*_lit` | `diffuseTex` * `diffuseColour` * vertex color, optional fog (`g_v4FogParams`/`g_v4FogColour`), and SH + 3-light accumulation in `*_lit` |
+| `diffuse_rim` | 4,123 | `rigidmesh`, `rigid_skin`, `smooth_skin_1..3`, `*_lit` | Adds `g_v3LightAmbient` to `v0` in PS (both lit and unlit variants) |
+| `diffuse_uvanim` | 1,256 | `rigidmesh`, `rigid_skin`, `smooth_skin_1` (no `_lit` PS) | Unlit `tex * v0` with preshader-quantized UV scroll (`scrollUV`, `stepUV`, `fTime:TIME`) |
+| `diffuse_outline` | 796 | `rigidmesh`, `rigid_skin`, `smooth_skin_1..2`, `*_lit` | Same compiled VS/PS math as `diffuse` (`rigidmesh` / `lit`) in the PC `.fxo` |
+| `diffuse_specular_outline` | 159 | `<none>` (uses default technique) | SH + ambient in VS, Blinn-Phong specular (`glossTex`, `specularColour`, `specularPower * 4.0`) + fog in PS |
+| `waterwii` | 70 | `<none>` (`rigidmesh` technique) | World-XZ sine/cosine vertex wave (`waves = (0.10, 0.10, 0.04, 20.0)`), dual scrolling world-XZ UVs (`overlayTex` normal map, `reflectionTex` 2D map), Fresnel alpha, `+0.02` blue tint |
+| `sky` | 59 | `<none>` (`rigidmesh` technique) | Pins clip depth to `0.999 * w` (`mul oPos.zw, r0.x, c11.xyxy`), quantized UV scroll (`scrollUV`, `stepUV`, `fTime:TIME`) |
+| `diffuse_specular` | 3 | `<none>` | Identical VS/PS bytecode and preshader to `diffuse_specular_outline` |
+
+The remaining 5 `.fxo` files in `pc/shaders/` (`cloth`, `diffuse_normal`, `diffuse_vertex`, `primitive`, `water`) are not referenced by any `RenderModelTemplate` material in the PC packfile.
+
+## `Scooby.exe` runtime material & technique rules
+
+Disassembly of `Scooby.exe` explains three behaviors observed in the raw serialized descriptors:
+
+1. **Dynamic lighting technique selection (`draw.flags & 0x0400`)**:
+   In `0x4a3319..0x4a3422`, when a draw record's low flags word has bit `0x0400` set, the loader switches each material's technique to `"%s_lit"` (or `"lit"` when the material has no technique string). Static level geometry has `flags & 0x0400 == 0` and uses pre-baked vertex lighting via the unlit `rigidmesh` shader, whereas characters, vehicles, moving platforms, and dynamic props set `0x0400` to enable dynamic SH/light evaluation.
+2. **Runtime `diffuseColour` initialization (`0x4a3486`, `0x4a34f9`, `0x4a5b00`)**:
+   Although 796 `diffuse_uvanim` materials, 793 `diffuse_outline` materials, and 25 `diffuse` materials serialize `diffuseColour = [0, 0, 0, 1]` in the hunk descriptor, the model constructor calls `0x4a5b00` (`SetDiffuseColour`) with `0xffffffff` (`[1, 1, 1, 1]`) on every draw instance (and `0x4a5ee0` propagates that override to the `"diffuseColour"` parameter on each draw's cloned material parameters).
+3. **Scalar float parameters (`MaterialParam` `kind == 1`)**:
+   In `0x4c21f0` (`0x4c23a7`), `kind == 1` parameters with nonzero `val_or_off` point to a 32-bit float inside the descriptor and bind via `ID3DXEffect::SetFloat`, whereas `val_or_off == 0` (used by `fTime:TIME`) is skipped at load time so the runtime semantic can supply frame time.
+
+## Preshader (`PRES`/`FXLC`) formulas
+
+Disassembling the `PRES` / `FXLC` preshader chunks embedded in the `.fxo` vertex/pixel shaders yielded the exact parameter preprocessing:
+
+- **`diffuse_uvanim` & `sky`**:
+  - `t = fmod_signed(fTime * scrollUV.xy, 16.0)` (implemented in `FXLC` via `0.0625 * (fTime * scrollUV)`, `frc`, and `16.0 * ...`, preserving sign).
+  - `offset = floor(t / stepUV) * stepUV`. `diffuse_uvanim` adds `offset` to `in.uv` in `c9.xy`; `sky` computes `floor((in.uv + offset) / stepUV) * stepUV` via `c8.xy` and `c9 = 1 / stepUV`.
+- **`diffuse_specular` & `diffuse_specular_outline`**:
+  - Preshader multiplies `specularPower` by `4.0` (`c6.x = in[0] * 4.0`). The pixel shader evaluates `pow(max(dot(normalize(L + V), N), 0.0), c6.x) * glossTex.rgb * specularColour.rgb`.
+- **`waterwii`**:
+  - Vertex shader displaces `world.y += 0.04 * (sin(phase.x) + cos(phase.y))` where `phase = fmod_signed(world.xz, 20.0) * 0.10 * fTime`.
+  - Pixel shader derives `layer1_uv = world.xz * 0.02 + fTime * (0.10, -0.015)` and `layer2_uv = world.xz * 0.10 + (sin(fTime), cos(fTime)) * 0.027`, unpacks the tangent-space normal from `overlayTex` (`layer2_uv`), reflects `normalize(world - camera_pos)` around the world-space perturbed normal, and samples `reflectionTex` at `(reflect.x, reflect.z) + layer1_uv` multiplied by vertex color.
+  - Final RGB scales the reflection by `fReflectivity` (default `0.4`) and adds `+0.02` to blue (`min(b * fReflectivity + 0.02, 1.0)`); final alpha is `(1.0 - abs(reflect.y)) * 0.2 + 0.6`.

@@ -2,10 +2,13 @@ use back2frights_viewer::{
     Camera, CameraMode, CameraOptions, GpuVertex, SceneBatch, SceneData, SceneTexture,
     material::{
         AddressMode, CullMode, DepthTest, DiagnosticMode, FilterMode, MaterialLighting,
-        MaterialMode, MaterialSettings, MaterialState, SamplerSettings,
+        MaterialMode, MaterialSettings, MaterialState, SamplerSettings, ShaderTechnique,
     },
     render_offscreen_with_options,
-    renderer::{RenderStats, render_offscreen_with_materials, render_offscreen_with_stats},
+    renderer::{
+        RenderStats, render_offscreen_with_materials, render_offscreen_with_stats,
+        render_offscreen_with_stats_at_time,
+    },
 };
 
 const SIZE: u32 = 128;
@@ -366,4 +369,224 @@ fn culling_sampling_and_depth_compare() {
     assert_linear(pixel(&pixels, 96, 64), [0.0, 0.0, 1.0]);
     assert_linear(pixel(&pixels, 32, 96), [1.0, 0.0, 0.0]);
     assert_linear(pixel(&pixels, 96, 96), [0.0, 1.0, 0.0]);
+}
+
+fn render_at_time(
+    scene: &SceneData,
+    materials: &MaterialSettings,
+    time_sec: f32,
+) -> (Vec<u8>, RenderStats) {
+    let camera = Camera::from_options(scene, &camera_options(false));
+    render_offscreen_with_stats_at_time(
+        scene,
+        SIZE,
+        SIZE,
+        &camera,
+        materials,
+        DiagnosticMode::Lit,
+        time_sec,
+    )
+    .expect("render fixture offscreen at time")
+}
+
+#[test]
+fn uv_anim_scrolls_and_quantizes_over_time() {
+    let mut batch = quad(0.0, 0.0, 3.0, 0.8, [1.0; 4], 1.0);
+    batch.texture_index = Some(0);
+    for vertex in &mut batch.vertices {
+        vertex.uv = [0.1, 0.5];
+    }
+    let mut fixture = scene(vec![batch]);
+    fixture.textures.push(SceneTexture {
+        name: "RedBlueStrip".to_owned(),
+        width: 2,
+        height: 1,
+        mips: vec![vec![255, 0, 0, 255, 0, 0, 255, 255]],
+    });
+    let overrides = settings([(
+        0,
+        MaterialState {
+            mode: MaterialMode::Opaque,
+            lighting: MaterialLighting::Unlit,
+            shader: ShaderTechnique::UvAnim,
+            uv_scroll: [0.5, 0.0],
+            uv_step: [0.5, 0.5],
+            sampler: SamplerSettings {
+                filter: FilterMode::Nearest,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )]);
+
+    let (t0, _) = render_at_time(&fixture, &overrides, 0.0);
+    let (t_half, _) = render_at_time(&fixture, &overrides, 0.5);
+    let (t1, _) = render_at_time(&fixture, &overrides, 1.0);
+    assert_linear(pixel(&t0, 64, 64), [1.0, 0.0, 0.0]);
+    // time=0.5 gives scroll 0.25, quantized down to 0.0 -> UV 0.1 (still red texel)
+    assert_linear(pixel(&t_half, 64, 64), [1.0, 0.0, 0.0]);
+    // time=1.0 gives scroll 0.5, quantized to 0.5 -> UV 0.6 (blue texel)
+    assert_linear(pixel(&t1, 64, 64), [0.0, 0.0, 1.0]);
+}
+
+#[test]
+fn sky_pins_depth_to_far_plane() {
+    let sky_quad = quad(0.0, 0.0, 1.5, 0.8, [0.0, 0.0, 1.0, 1.0], 1.0);
+    let foreground_quad = quad(0.0, 0.0, 3.0, 0.4, [1.0, 0.0, 0.0, 1.0], 1.0);
+    let fixture = scene(vec![sky_quad, foreground_quad]);
+    let overrides = settings([
+        (
+            0,
+            MaterialState {
+                mode: MaterialMode::Opaque,
+                lighting: MaterialLighting::Unlit,
+                shader: ShaderTechnique::Sky,
+                ..Default::default()
+            },
+        ),
+        (
+            1,
+            MaterialState {
+                mode: MaterialMode::Opaque,
+                lighting: MaterialLighting::Unlit,
+                ..Default::default()
+            },
+        ),
+    ]);
+    let (pixels, _) = render(&fixture, &overrides, false, DiagnosticMode::Lit);
+    // Center is covered by foreground_quad (z=3.0), which wins depth test against Sky (0.999*w).
+    assert_linear(pixel(&pixels, 64, 64), [1.0, 0.0, 0.0]);
+    // Outer edge is covered only by sky_quad.
+    assert_linear(pixel(&pixels, 20, 64), [0.0, 0.0, 1.0]);
+}
+
+#[test]
+fn specular_adds_gloss_modulated_highlight() {
+    let mut left = quad(-0.55, 0.0, 3.0, 0.35, [0.2, 0.2, 0.2, 1.0], 1.0);
+    let mut right = quad(0.55, 0.0, 3.0, 0.35, [0.2, 0.2, 0.2, 1.0], 1.0);
+    for vertex in left.vertices.iter_mut().chain(right.vertices.iter_mut()) {
+        // Point normal toward the key + view half-vector so specular reflection is strong.
+        vertex.normal = [0.24, 0.42, -0.87];
+    }
+    let mut fixture = scene(vec![left, right]);
+    fixture.textures.push(SceneTexture {
+        name: "BlackGloss".to_owned(),
+        width: 1,
+        height: 1,
+        mips: vec![vec![0, 0, 0, 255]],
+    });
+    fixture.textures.push(SceneTexture {
+        name: "WhiteGloss".to_owned(),
+        width: 1,
+        height: 1,
+        mips: vec![vec![255, 255, 255, 255]],
+    });
+    let overrides = settings([
+        (
+            0,
+            MaterialState {
+                mode: MaterialMode::Opaque,
+                lighting: MaterialLighting::Preview,
+                shader: ShaderTechnique::Specular,
+                specular_color: [1.0, 0.5, 0.0],
+                specular_power: 1.0,
+                secondary_texture_index: Some(0),
+                ..Default::default()
+            },
+        ),
+        (
+            1,
+            MaterialState {
+                mode: MaterialMode::Opaque,
+                lighting: MaterialLighting::Preview,
+                shader: ShaderTechnique::Specular,
+                specular_color: [1.0, 0.5, 0.0],
+                specular_power: 1.0,
+                secondary_texture_index: Some(1),
+                ..Default::default()
+            },
+        ),
+    ]);
+    let (pixels, _) = render(&fixture, &overrides, false, DiagnosticMode::Lit);
+    let dark_gloss = pixel(&pixels, 32, 64);
+    let bright_gloss = pixel(&pixels, 96, 64);
+    assert!(
+        bright_gloss[0] > dark_gloss[0] + 50,
+        "expected bright gloss highlight ({bright_gloss:?}) > black gloss ({dark_gloss:?})"
+    );
+}
+
+#[test]
+fn water_wii_samples_reflection_with_fresnel_alpha_and_animates() {
+    let background = quad(0.0, 0.0, 4.0, 1.5, [0.0, 0.5, 0.0, 1.0], 1.0);
+    // Horizontal water sheet spanning X/Z in front of the camera at y = -0.2, z in [1.5, 3.5]
+    let water_verts =
+        [(-1.5_f32, 1.5_f32), (1.5, 1.5), (1.5, 3.5), (-1.5, 3.5)].map(|(x, z)| GpuVertex {
+            position: [x, -0.2, z],
+            normal: [0.0, 1.0, 0.0],
+            uv: [0.0, 0.0],
+            color: [1.0, 1.0, 1.0, 1.0],
+        });
+    let mut water = SceneBatch {
+        draw_name: String::new(),
+        vertices: water_verts.to_vec(),
+        indices: vec![0, 1, 2, 0, 2, 3],
+        diffuse_color: [1.0; 4],
+        texture_index: Some(0),
+        texture_stem: Some("water_tex".to_owned()),
+    };
+    let mut fixture = scene(vec![background, {
+        water.texture_index = Some(0);
+        water
+    }]);
+    // Texture 0: flat tangent-space normal map (0.5, 0.5, 1.0)
+    fixture.textures.push(SceneTexture {
+        name: "FlatNormal".to_owned(),
+        width: 1,
+        height: 1,
+        mips: vec![vec![128, 128, 255, 255]],
+    });
+    // Texture 1: 2x1 red/white reflection strip so UV scrolling visibly changes color over time
+    fixture.textures.push(SceneTexture {
+        name: "WaterReflection".to_owned(),
+        width: 2,
+        height: 1,
+        mips: vec![vec![255, 0, 0, 255, 255, 255, 255, 255]],
+    });
+    let overrides = settings([
+        (
+            0,
+            MaterialState {
+                mode: MaterialMode::Opaque,
+                lighting: MaterialLighting::Unlit,
+                ..Default::default()
+            },
+        ),
+        (
+            1,
+            MaterialState {
+                mode: MaterialMode::AlphaBlend,
+                lighting: MaterialLighting::Unlit,
+                shader: ShaderTechnique::WaterWii,
+                reflectivity: 0.4,
+                secondary_texture_index: Some(1),
+                sampler: SamplerSettings {
+                    filter: FilterMode::Nearest,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ),
+    ]);
+
+    let (t0, _) = render_at_time(&fixture, &overrides, 0.0);
+    let (t_later, _) = render_at_time(&fixture, &overrides, 5.0);
+    let center_t0 = pixel(&t0, 64, 80);
+    let center_later = pixel(&t_later, 64, 80);
+    // Blue channel includes waterwii's +0.02 tint blended over green background.
+    assert!(center_t0[2] > 0, "expected blue tint in {center_t0:?}");
+    assert_ne!(
+        center_t0, center_later,
+        "expected water reflection to animate across time"
+    );
 }

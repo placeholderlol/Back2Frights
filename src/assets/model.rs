@@ -22,6 +22,7 @@ pub struct Attachment {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum MaterialParamValue<'a> {
     Texture(Option<&'a str>),
+    Float(Option<f32>),
     Float4([f32; 4]),
     Raw(u32),
 }
@@ -44,35 +45,56 @@ pub struct Material<'a> {
 }
 
 impl<'a> Material<'a> {
+    /// Return a named texture parameter without its extension, matching `0x46aad0`.
+    pub fn texture_stem(&self, param_name: &str) -> Option<&'a str> {
+        let tex = self
+            .params
+            .iter()
+            .find_map(|param| match (param.name, param.value) {
+                (name, MaterialParamValue::Texture(Some(tex))) if name == param_name => Some(tex),
+                _ => None,
+            })?;
+        Some(tex.rsplit_once('.').map_or(tex, |(stem, _)| stem))
+    }
+
     /// Return the diffuse texture name without its extension, matching `0x46aad0`.
     ///
     /// Prefers the `"diffuseTex"` parameter and falls back to the first
     /// non-empty texture parameter.
     pub fn diffuse_texture_stem(&self) -> Option<&'a str> {
-        let tex = self
-            .params
+        if let Some(stem) = self.texture_stem("diffuseTex") {
+            return Some(stem);
+        }
+        let tex = self.params.iter().find_map(|param| match param.value {
+            MaterialParamValue::Texture(Some(name)) => Some(name),
+            _ => None,
+        })?;
+        Some(tex.rsplit_once('.').map_or(tex, |(stem, _)| stem))
+    }
+
+    /// Return a named scalar float (`kind == 1`) parameter if present and non-null.
+    pub fn float_param(&self, param_name: &str) -> Option<f32> {
+        self.params
             .iter()
             .find_map(|param| match (param.name, param.value) {
-                ("diffuseTex", MaterialParamValue::Texture(Some(name))) => Some(name),
+                (name, MaterialParamValue::Float(Some(val))) if name == param_name => Some(val),
                 _ => None,
             })
-            .or_else(|| {
-                self.params.iter().find_map(|param| match param.value {
-                    MaterialParamValue::Texture(Some(name)) => Some(name),
-                    _ => None,
-                })
-            })?;
-        Some(tex.rsplit_once('.').map_or(tex, |(stem, _)| stem))
+    }
+
+    /// Return a named `[f32; 4]` (`kind == 2`) parameter if present.
+    pub fn float4_param(&self, param_name: &str) -> Option<[f32; 4]> {
+        self.params
+            .iter()
+            .find_map(|param| match (param.name, param.value) {
+                (name, MaterialParamValue::Float4(val)) if name == param_name => Some(val),
+                _ => None,
+            })
     }
 
     /// Return the `"diffuseColour"` parameter, defaulting to opaque white.
     pub fn diffuse_color(&self) -> [f32; 4] {
-        self.params
-            .iter()
-            .find_map(|param| match (param.name, param.value) {
-                ("diffuseColour", MaterialParamValue::Float4(color)) => Some(color),
-                _ => None,
-            })
+        self.float4_param("diffuseColour")
             .unwrap_or([1.0, 1.0, 1.0, 1.0])
     }
 }
@@ -130,6 +152,11 @@ impl DrawRecord<'_> {
     /// Whether this draw record uses hardware/software skinning (`flags & 1 != 0`).
     pub fn is_skinned(&self) -> bool {
         self.flags & 1 != 0
+    }
+
+    /// Whether this draw record requests the dynamically lit shader technique (`flags & 0x0400 != 0`).
+    pub fn is_dynamically_lit(&self) -> bool {
+        self.flags & 0x0400 != 0
     }
 }
 
@@ -648,6 +675,18 @@ fn parse_materials<'a>(
                         Some(read_c_str(descriptor, val_or_off)?)
                     };
                     MaterialParamValue::Texture(tex)
+                }
+                1 => {
+                    if val_or_off == 0 {
+                        MaterialParamValue::Float(None)
+                    } else {
+                        let off = val_or_off as usize;
+                        let float_bytes = descriptor
+                            .get(off..)
+                            .and_then(|s| s.get(..4))
+                            .ok_or(GraphicsError::MeshDescriptor)?;
+                        MaterialParamValue::Float(Some(f32_le(float_bytes)))
+                    }
                 }
                 2 => {
                     let off = val_or_off as usize;

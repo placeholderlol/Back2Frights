@@ -83,9 +83,10 @@ Pass `--max-frames <N>` to exit automatically after `N` rendered frames (useful 
 
 ### Rendering and diagnostics
 
-The default viewer maps each model draw's PC queue and cull selector to cached wgpu states. The geometry assembler keeps distinct states apart and preserves local bounds on blended draws for camera-depth sorting. The lighting on opaque geometry is still the viewer's preview lighting. Liquid animation, original fog and lights, and regional visibility are open.
+The default viewer maps each model draw's PC queue, cull selector, dynamic lighting flag (`0x0400`), and `.fxo` shader technique (`Standard`, `UvAnim`, `Sky`, `Specular`, `WaterWii`) to cached `wgpu` states and WGSL shader paths. The geometry assembler keeps distinct states apart, applies the runtime `diffuseColour` override (`[1, 1, 1, 1]`), and preserves local bounds on blended draws for camera-depth sorting. Dynamically lit and specular draws use the viewer's preview lighting; original fog, dynamic point/SH lights, and regional visibility remain open.
 
 - `--legacy-materials` selects the former uniform cutout state and batching for comparisons.
+- `--time <SECONDS>` sets the shader animation timestamp (used directly for offscreen captures, or as the starting time for live windows where animated water and scrolling UVs advance continuously).
 - `--view` selects `lit`, `unlit`, `normals`, `batches`, `vertex-colors`, `uv`, `depth`, `missing-textures`, or `blend`. Diagnostic colors retain the selected material's coverage and compositing.
 - `--diagnostics` or **F3** show live frame intervals, CPU render time, submitted draws and triangles, loaded region and placement counts, cached pipelines and material bindings, camera pose, and uploaded RGBA8 mip bytes. The texture byte estimate excludes driver allocation overhead.
 - **V** cycles the diagnostic views. **I** or `--inspect` picks the geometry along the center ray and reports its original draw, effect, technique, flags and queue when available. The CPU ray includes geometry the GPU may cull or discard.

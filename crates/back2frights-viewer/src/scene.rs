@@ -632,11 +632,6 @@ impl SceneData {
             let xform = InstanceTransform::from_row_major(&instance.world_transform);
 
             for (draw_idx, draw) in instance.model.draws().iter().enumerate() {
-                let pc_state = if use_pc_states {
-                    PcDrawState::from_draw(draw, instance.model.scene_link_offset() == 0)
-                } else {
-                    None
-                };
                 for (batch_idx, batch) in draw.batches.iter().enumerate() {
                     // `decode_batch_vertices` already transforms vertices into bind-pose model
                     // space using `bind_pose_world_matrices`, so applying `instance.world_transform`
@@ -647,15 +642,59 @@ impl SceneData {
                     }
 
                     let material = &instance.model.materials()[batch.material_index];
-                    let diffuse_color = material.diffuse_color();
-                    let texture_stem = material.diffuse_texture_stem();
-                    let texture_index = texture_stem.and_then(|stem| {
+                    let diffuse_color = if use_pc_states {
+                        // Scooby.exe overrides per-draw diffuseColour to 0xFFFFFFFF during
+                        // model instantiation (0x4a3486 / 0x4a34f9 -> 0x4a5b00).
+                        [1.0, 1.0, 1.0, 1.0]
+                    } else {
+                        material.diffuse_color()
+                    };
+                    let mut lookup_stem = |stem: &str, ignore_white: bool| -> Option<usize> {
                         let found = lookup_texture(texture_map, stem);
-                        if found.is_none() && missing_textures.insert(stem.to_ascii_lowercase()) {
+                        if found.is_none()
+                            && !(ignore_white && stem.eq_ignore_ascii_case("white"))
+                            && missing_textures.insert(stem.to_ascii_lowercase())
+                        {
                             scene_missing_textures.push(stem.to_owned());
                         }
                         found
-                    });
+                    };
+                    let (texture_stem, secondary_stem, ignore_missing_secondary_white) =
+                        if use_pc_states && material.shader_name.eq_ignore_ascii_case("waterwii") {
+                            (
+                                material.texture_stem("overlayTex"),
+                                material.texture_stem("reflectionTex"),
+                                false,
+                            )
+                        } else if use_pc_states
+                            && (material
+                                .shader_name
+                                .eq_ignore_ascii_case("diffuse_specular")
+                                || material
+                                    .shader_name
+                                    .eq_ignore_ascii_case("diffuse_specular_outline"))
+                        {
+                            (
+                                material.diffuse_texture_stem(),
+                                material.texture_stem("glossTex"),
+                                true,
+                            )
+                        } else {
+                            (material.diffuse_texture_stem(), None, false)
+                        };
+                    let texture_index = texture_stem.and_then(|stem| lookup_stem(stem, false));
+                    let secondary_texture_index = secondary_stem
+                        .and_then(|stem| lookup_stem(stem, ignore_missing_secondary_white));
+                    let pc_state = if use_pc_states {
+                        PcDrawState::from_draw_and_material(
+                            draw,
+                            material,
+                            instance.model.scene_link_offset() == 0,
+                            secondary_texture_index,
+                        )
+                    } else {
+                        None
+                    };
 
                     let color_key = [
                         diffuse_color[0].to_bits(),

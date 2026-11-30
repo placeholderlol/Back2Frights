@@ -121,7 +121,7 @@ explicit assignments for blend factors, operations or enable states, alpha
 test or reference states, cull mode, or depth enable, comparison or writes.
 The draw submission and dispatcher provide the observed state assignments.
 The compiled passes still select shaders, and the inputs used to compute
-fragment alpha can vary by technique. [Packfile digest matches](../formats/pc-packfile.md#identifying-the-repeated-entries) ·
+fragment alpha and animation can vary by technique. [Compiled shaders and preshaders](pc-shaders.md) · [Packfile digest matches](../formats/pc-packfile.md#identifying-the-repeated-entries) ·
 [Wine 10.0 compiled effect reader](https://github.com/wine-mirror/wine/blob/wine-10.0/dlls/d3dx9_36/effect.c)
 
 ## Archive cross-check

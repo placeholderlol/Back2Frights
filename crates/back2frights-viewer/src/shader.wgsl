@@ -2,20 +2,31 @@ struct FrameUniforms {
     view_proj: mat4x4<f32>,
     camera_pos: vec4<f32>,
     diagnostic: u32,
+    time_sec: f32,
 };
 
 struct MaterialUniforms {
     diffuse_color: vec4<f32>,
+    uv_anim: vec4<f32>,
+    specular_params: vec4<f32>,
     mode: u32,
     cutout_threshold: f32,
     discard_zero_alpha: u32,
     lighting: u32,
     missing_texture: u32,
+    shader_kind: u32,
+    reflectivity: f32,
 };
 
 const MATERIAL_LEGACY = 0u;
 const MATERIAL_CUTOUT = 2u;
 const MATERIAL_BLEND = 3u;
+
+const SHADER_STANDARD = 0u;
+const SHADER_UV_ANIM = 1u;
+const SHADER_SKY = 2u;
+const SHADER_SPECULAR = 3u;
+const SHADER_WATER_WII = 4u;
 
 const VIEW_LIT = 0u;
 const VIEW_UNLIT = 1u;
@@ -39,6 +50,9 @@ var diffuse_tex: texture_2d<f32>;
 @group(1) @binding(2)
 var diffuse_sampler: sampler;
 
+@group(1) @binding(3)
+var secondary_tex: texture_2d<f32>;
+
 struct VertexInput {
     @builtin(instance_index) batch_index: u32,
     @location(0) position: vec3<f32>,
@@ -56,39 +70,57 @@ struct VertexOutput {
     @location(4) @interpolate(flat) batch_index: u32,
 };
 
+fn fmod_signed(x: vec2<f32>, period: f32) -> vec2<f32> {
+    return x - trunc(x / period) * period;
+}
+
+fn quantize_uv(uv: vec2<f32>, step_uv: vec2<f32>) -> vec2<f32> {
+    let qx = select(uv.x, floor(uv.x / step_uv.x) * step_uv.x, step_uv.x > 0.0);
+    let qy = select(uv.y, floor(uv.y / step_uv.y) * step_uv.y, step_uv.y > 0.0);
+    return vec2<f32>(qx, qy);
+}
+
 @vertex
 fn vs_main(in: VertexInput) -> VertexOutput {
+    var world_pos = in.position;
+    var uv = in.uv;
+
+    if material.shader_kind == SHADER_UV_ANIM {
+        let scroll = quantize_uv(fmod_signed(frame.time_sec * material.uv_anim.xy, 16.0), material.uv_anim.zw);
+        uv = in.uv + scroll;
+    } else if material.shader_kind == SHADER_SKY {
+        let scroll = fmod_signed(frame.time_sec * material.uv_anim.xy, 16.0);
+        uv = quantize_uv(in.uv + scroll, material.uv_anim.zw);
+    } else if material.shader_kind == SHADER_WATER_WII {
+        // Matches waterwii.fxo VS: waves = (0.10, 0.10, 0.04, 20.0)
+        let w_xz = world_pos.xz - trunc(world_pos.xz / 20.0) * 20.0;
+        let phase = w_xz * vec2<f32>(0.10, 0.10) * frame.time_sec;
+        world_pos.y += 0.04 * (sin(phase.x) + cos(phase.y));
+    }
+
+    var clip_pos = frame.view_proj * vec4<f32>(world_pos, 1.0);
+    if material.shader_kind == SHADER_SKY {
+        clip_pos.z = clip_pos.w * 0.999;
+    }
+
     var out: VertexOutput;
-    out.clip_position = frame.view_proj * vec4<f32>(in.position, 1.0);
-    out.world_pos = in.position;
+    out.clip_position = clip_pos;
+    out.world_pos = world_pos;
     out.normal = in.normal;
-    out.uv = in.uv;
+    out.uv = uv;
     out.color = in.color;
     out.batch_index = in.batch_index;
     return out;
 }
 
-@fragment
-fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
-    let tex = textureSample(diffuse_tex, diffuse_sampler, in.uv);
-    let texture_alpha = tex.a * material.diffuse_color.a;
-    let authored_alpha = clamp(texture_alpha * in.color.a, 0.0, 1.0);
-    if (material.mode == MATERIAL_LEGACY && texture_alpha < material.cutout_threshold)
-        || (material.mode == MATERIAL_CUTOUT && authored_alpha < material.cutout_threshold)
-        || (material.discard_zero_alpha != 0u && authored_alpha <= 0.0) {
-        discard;
-    }
-    let output_alpha = select(1.0, authored_alpha, material.mode >= MATERIAL_BLEND);
-
-    let albedo = tex.rgb * material.diffuse_color.rgb * in.color.rgb;
-    if frame.diagnostic == VIEW_UNLIT || (frame.diagnostic == VIEW_LIT && material.lighting != 0u) {
-        return vec4<f32>(albedo, output_alpha);
-    }
-
-    let n_len = length(in.normal);
-    let n = select(vec3<f32>(0.0, 1.0, 0.0), in.normal / n_len, n_len > 1e-5);
+fn diagnostic_overlay(
+    in: VertexOutput,
+    normal: vec3<f32>,
+    uv: vec2<f32>,
+    output_alpha: f32,
+) -> vec4<f32> {
     if frame.diagnostic == VIEW_NORMALS {
-        return vec4<f32>(n * 0.5 + 0.5, output_alpha);
+        return vec4<f32>(normal * 0.5 + 0.5, output_alpha);
     }
     if frame.diagnostic == VIEW_BATCHES {
         let hash = (in.batch_index + 1u) * 2654435761u;
@@ -99,7 +131,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         return vec4<f32>(in.color.rgb, output_alpha);
     }
     if frame.diagnostic == VIEW_UV {
-        return vec4<f32>(fract(in.uv), 0.0, output_alpha);
+        return vec4<f32>(fract(uv), 0.0, output_alpha);
     }
     if frame.diagnostic == VIEW_DEPTH {
         let depth = sqrt(sqrt(max(1.0 - in.clip_position.z, 0.0)));
@@ -109,22 +141,83 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let color = select(vec3<f32>(0.15), vec3<f32>(1.0, 0.0, 1.0), material.missing_texture != 0u);
         return vec4<f32>(color, output_alpha);
     }
-    if frame.diagnostic == VIEW_BLEND {
-        let colors = array(
-            vec3<f32>(0.50, 0.50, 0.50), // Legacy
-            vec3<f32>(0.10, 0.30, 0.95), // Opaque
-            vec3<f32>(0.10, 0.85, 0.25), // Cutout
-            vec3<f32>(0.80, 0.13, 0.68), // Straight alpha
-            vec3<f32>(0.95, 0.53, 0.08), // Additive
-            vec3<f32>(0.10, 0.82, 0.83), // Premultiplied
-            vec3<f32>(0.48, 0.25, 0.95), // Multiply
-            vec3<f32>(0.95, 0.08, 0.08), // Reverse subtract
+    let colors = array(
+        vec3<f32>(0.50, 0.50, 0.50), // Legacy
+        vec3<f32>(0.10, 0.30, 0.95), // Opaque
+        vec3<f32>(0.10, 0.85, 0.25), // Cutout
+        vec3<f32>(0.80, 0.13, 0.68), // Straight alpha
+        vec3<f32>(0.95, 0.53, 0.08), // Additive
+        vec3<f32>(0.10, 0.82, 0.83), // Premultiplied
+        vec3<f32>(0.48, 0.25, 0.95), // Multiply
+        vec3<f32>(0.95, 0.08, 0.08), // Reverse subtract
+    );
+    return vec4<f32>(colors[material.mode], output_alpha);
+}
+
+fn check_alpha_discard(authored_alpha: f32, texture_alpha: f32) {
+    if (material.mode == MATERIAL_LEGACY && texture_alpha < material.cutout_threshold)
+        || (material.mode == MATERIAL_CUTOUT && authored_alpha < material.cutout_threshold)
+        || (material.discard_zero_alpha != 0u && authored_alpha <= 0.0) {
+        discard;
+    }
+}
+
+@fragment
+fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+    let n_len = length(in.normal);
+    let n = select(vec3<f32>(0.0, 1.0, 0.0), in.normal / n_len, n_len > 1e-5);
+
+    if material.shader_kind == SHADER_WATER_WII {
+        // Matches waterwii.fxo: layer1_scale=0.02, layer1_scroll=(0.10, -0.015),
+        // layer2_scale=0.10, layer2_scroll=(0.027, -0.02) via sin/cos preshader.
+        let layer1_uv = in.world_pos.xz * 0.02 + frame.time_sec * vec2<f32>(0.10, -0.015);
+        let layer2_uv = vec2<f32>(
+            in.world_pos.x * 0.10 + sin(frame.time_sec) * 0.027,
+            in.world_pos.z * 0.10 + cos(frame.time_sec) * 0.027,
         );
-        return vec4<f32>(colors[material.mode], output_alpha);
+        let n_tex = textureSample(diffuse_tex, diffuse_sampler, layer2_uv).xyz * 2.0 - 1.0;
+        let ref_axis = select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(1.0, 0.0, 0.0), abs(n.z) > 0.9);
+        let t = normalize(cross(ref_axis, n));
+        let b = cross(n, t);
+        let perturbed_n = normalize(n_tex.x * t + n_tex.y * b + n_tex.z * n);
+
+        let view_vec = normalize(in.world_pos - frame.camera_pos.xyz);
+        let refl_dir = reflect(view_vec, perturbed_n);
+        let refl_uv = vec2<f32>(refl_dir.x, refl_dir.z) + layer1_uv;
+        let refl_tex = textureSample(secondary_tex, diffuse_sampler, refl_uv).rgb * in.color.rgb;
+
+        let water_alpha = clamp((1.0 - abs(refl_dir.y)) * 0.2 + 0.6, 0.0, 1.0);
+        check_alpha_discard(water_alpha, water_alpha);
+
+        let output_alpha = select(1.0, water_alpha, material.mode >= MATERIAL_BLEND);
+        if frame.diagnostic >= VIEW_NORMALS {
+            return diagnostic_overlay(in, perturbed_n, layer1_uv, output_alpha);
+        }
+
+        let water_rgb = vec3<f32>(
+            refl_tex.r * material.reflectivity,
+            refl_tex.g * material.reflectivity,
+            min(refl_tex.b * material.reflectivity + 0.02, 1.0),
+        );
+        return vec4<f32>(water_rgb, output_alpha);
+    }
+
+    let tex = textureSample(diffuse_tex, diffuse_sampler, in.uv);
+    let gloss = textureSample(secondary_tex, diffuse_sampler, in.uv);
+    let texture_alpha = tex.a * material.diffuse_color.a;
+    let authored_alpha = clamp(texture_alpha * in.color.a, 0.0, 1.0);
+    check_alpha_discard(authored_alpha, texture_alpha);
+
+    let output_alpha = select(1.0, authored_alpha, material.mode >= MATERIAL_BLEND);
+    let albedo = tex.rgb * material.diffuse_color.rgb * in.color.rgb;
+    if frame.diagnostic == VIEW_UNLIT || (frame.diagnostic == VIEW_LIT && material.lighting != 0u) {
+        return vec4<f32>(albedo, output_alpha);
+    }
+    if frame.diagnostic >= VIEW_NORMALS {
+        return diagnostic_overlay(in, n, in.uv, output_alpha);
     }
 
     let v = normalize(frame.camera_pos.xyz - in.world_pos);
-
     let key_dir = normalize(vec3<f32>(0.45, 0.80, 0.55));
     let fill_dir = normalize(vec3<f32>(-0.60, 0.25, -0.50));
     let ndotl_key = max(dot(n, key_dir), 0.0);
@@ -138,8 +231,14 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let fill_light = vec3<f32>(0.22, 0.26, 0.34) * ndotl_fill;
 
     let rim_factor = pow(1.0 - max(dot(n, v), 0.0), 3.0);
-    let rim_light = vec3<f32>(0.75, 0.85, 1.0) * (rim_factor * 0.22);
+    let albedo_max = max(albedo.r, max(albedo.g, albedo.b));
+    let rim_light = vec3<f32>(0.75, 0.85, 1.0) * (rim_factor * 0.22 * clamp(albedo_max * 2.0, 0.0, 1.0));
 
-    let lit = albedo * (hemi + key_light + fill_light) + rim_light;
+    var lit = albedo * (hemi + key_light + fill_light) + rim_light;
+    if material.shader_kind == SHADER_SPECULAR {
+        let half_vec = normalize(key_dir + v);
+        let spec = pow(max(dot(half_vec, n), 0.0), max(material.specular_params.w, 1e-4));
+        lit += gloss.rgb * material.specular_params.rgb * spec;
+    }
     return vec4<f32>(lit, output_alpha);
 }
