@@ -19,6 +19,7 @@ fn batch(name: &str, positions: &[[f32; 3]], indices: &[u32]) -> SceneBatch {
         diffuse_color: [1.0; 4],
         texture_index: None,
         texture_stem: None,
+        region_index: None,
     }
 }
 
@@ -32,6 +33,10 @@ fn scene(batches: Vec<SceneBatch>) -> SceneData {
         center: [0.0, 0.0, 3.0],
         radius: 3.0,
         missing_textures: Vec::new(),
+        region_graph: None,
+        region_names: Vec::new(),
+        scene_lighting: None,
+        collision_world: None,
     }
 }
 

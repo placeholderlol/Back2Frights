@@ -5,7 +5,10 @@ use std::{
 
 use back2frights_packfile::{
     Packfile,
-    assets::{EntityPlacement, HunkFile, ManifestChain, Model, Texture2d, TextureFormat},
+    assets::{
+        CollisionWorld, EntityPlacement, HunkFile, ManifestChain, Model, RegionGraph,
+        SceneLighting, Texture2d, TextureFormat,
+    },
     packfile_name_hash,
 };
 use bytemuck::{Pod, Zeroable};
@@ -136,6 +139,7 @@ pub struct SceneBatch {
     pub diffuse_color: [f32; 4],
     pub texture_index: Option<usize>,
     pub texture_stem: Option<String>,
+    pub region_index: Option<usize>,
 }
 
 /// Row-major D3D9 identity matrix.
@@ -174,6 +178,10 @@ pub struct SceneData {
     pub center: [f32; 3],
     pub radius: f32,
     pub missing_textures: Vec<String>,
+    pub region_graph: Option<RegionGraph>,
+    pub region_names: Vec<String>,
+    pub scene_lighting: Option<SceneLighting>,
+    pub collision_world: Option<CollisionWorld>,
 }
 
 /// PC draw states and original resource identifiers for the generated scene.
@@ -733,6 +741,7 @@ impl SceneData {
                             diffuse_color,
                             texture_index,
                             texture_stem: texture_stem.map(str::to_owned),
+                            region_index: None,
                         });
                         if use_pc_states {
                             render_data.provenance.batches.push(Vec::new());
@@ -789,6 +798,10 @@ impl SceneData {
             center,
             radius,
             missing_textures: scene_missing_textures,
+            region_graph: None,
+            region_names: Vec::new(),
+            scene_lighting: None,
+            collision_world: None,
         };
         Ok((scene, render_data))
     }

@@ -474,6 +474,10 @@ mod tests {
             center: [0.0; 3],
             radius: 10.0,
             missing_textures: Vec::new(),
+            region_graph: None,
+            region_names: Vec::new(),
+            scene_lighting: None,
+            collision_world: None,
         };
         let mut original = Camera::from_options_with_orbit(
             &scene,

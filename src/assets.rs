@@ -1,12 +1,25 @@
 //! Parsers for independently verified payload layouts in the PC Packfile.
 
+mod animation;
+mod collision;
 mod files;
 mod graphics;
 mod hunk;
+mod lighting;
 mod model;
 mod placement;
+mod regions;
 mod texture_decode;
 
+pub use animation::{
+    AnimationClipData, AnimationError, AnimationEvaluator, AnimationEvent, AnimationKeyframe,
+    AnimationTrack, PlaybackMode, SkeletonPose, SkinnedVertex, TrackChannelMask,
+    evaluate_skeleton_pose, parse_animation_clip, skin_batch_vertices,
+};
+pub use collision::{
+    ClankBody, ClankChunkVersion, ClankShape, ColliderInstance, CollisionError, CollisionQuery,
+    CollisionWorld, GroundHit, MoveSweepResult, RayHit,
+};
 pub use files::{
     Directive, Manifest, ManifestChain, ManifestError, ManifestResolveError, ResolvedEntry,
     ResolvedHunk, ResolvedManifest,
@@ -16,6 +29,11 @@ pub use graphics::{
     TextureFormat, VertexElement,
 };
 pub use hunk::{Chunk, HunkError, HunkFile, Resource, Resources};
+pub use lighting::{
+    AngleFalloff, DirectionalLightZone, DistanceFalloff, DynamicLightSample, EvaluatedLighting,
+    FogMode, FogState, LevelLightingDefaults, LightPulseFunc, LightingError, PointLight,
+    SceneLighting, ShCoefficients, SpotLight,
+};
 pub use model::{
     Attachment, DecodedVertex, DrawBatch, DrawRecord, Material, MaterialParam, MaterialParamValue,
     Model, PrimitiveType, SkinData,
@@ -23,6 +41,10 @@ pub use model::{
 pub use placement::{
     EntityLink, EntityPlacement, EntityProperty, EntityRecord, EntityRef, PlacementError,
     PropertyValue, placement_matrix_to_d3d9,
+};
+pub use regions::{
+    AreaTriggerVolume, LevelRegionSpec, RegionAction, RegionController, RegionError, RegionGraph,
+    RegionTransition,
 };
 
 fn u16_le(bytes: &[u8]) -> u16 {

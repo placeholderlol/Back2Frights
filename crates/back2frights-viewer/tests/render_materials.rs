@@ -36,6 +36,7 @@ fn quad(
         diffuse_color: diffuse,
         texture_index: None,
         texture_stem: None,
+        region_index: None,
     }
 }
 
@@ -49,6 +50,10 @@ fn scene(batches: Vec<SceneBatch>) -> SceneData {
         center: [0.0, 0.0, 3.0],
         radius: 3.0,
         missing_textures: Vec::new(),
+        region_graph: None,
+        region_names: Vec::new(),
+        scene_lighting: None,
+        collision_world: None,
     }
 }
 
@@ -534,6 +539,7 @@ fn water_wii_samples_reflection_with_fresnel_alpha_and_animates() {
         diffuse_color: [1.0; 4],
         texture_index: Some(0),
         texture_stem: Some("water_tex".to_owned()),
+        region_index: None,
     };
     let mut fixture = scene(vec![background, {
         water.texture_index = Some(0);

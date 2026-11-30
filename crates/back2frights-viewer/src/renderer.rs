@@ -2128,6 +2128,10 @@ mod tests {
             center: [0.0, 0.0, 0.0],
             radius: 10.0,
             missing_textures: vec![],
+            region_graph: None,
+            region_names: vec![],
+            scene_lighting: None,
+            collision_world: None,
         }
     }
 

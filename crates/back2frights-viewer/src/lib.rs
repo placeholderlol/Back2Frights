@@ -11,7 +11,8 @@ pub mod scene;
 use std::io;
 
 use back2frights_packfile::assets::{
-    GraphicsError, HunkError, ManifestResolveError, PlacementError,
+    AnimationError, CollisionError, GraphicsError, HunkError, LightingError, ManifestResolveError,
+    PlacementError, RegionError,
 };
 use thiserror::Error;
 
@@ -45,6 +46,18 @@ pub enum ViewerError {
 
     #[error("graphics asset error: {0}")]
     Graphics(#[from] GraphicsError),
+
+    #[error("region error: {0}")]
+    Region(#[from] RegionError),
+
+    #[error("lighting error: {0}")]
+    Lighting(#[from] LightingError),
+
+    #[error("animation error: {0}")]
+    Animation(#[from] AnimationError),
+
+    #[error("collision error: {0}")]
+    Collision(#[from] CollisionError),
 
     #[error("I/O error: {0}")]
     Io(#[from] io::Error),
