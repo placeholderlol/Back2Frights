@@ -21,6 +21,7 @@ otherwise mirror asymmetric textures such as Scooby-Doo's `"SD"` collar tag.
 | `0x04` | u16 | Draw record count |
 | `0x06` | u16 | Skeleton node count |
 | `0x08` | u16 | Node-to-draw attachment count |
+| `0x0c` | u16 | Node hash entry count |
 | `0x10` | u16 | Embedded animation clip count |
 | `0x16` | u16 | Number of vertex declarations |
 | `0x18` | u16 | Vertex/index buffer pair count |
@@ -28,6 +29,7 @@ otherwise mirror asymmetric textures such as Scooby-Doo's `"SD"` collar tag.
 | `0x20` | u32 | Offset of the 20-byte per-pair descriptor table |
 | `0x24` | u32 | Offset of the 80-byte (`0x50`) draw record array |
 | `0x28` | u32 | Offset of the 8-byte attachment array |
+| `0x2c` | u32 | Offset of the 8-byte `(node_hash, node_index)` lookup table |
 | `0x34` | u32 | Offset of the `i16` node parent index array |
 | `0x38` | u32 | Offset of the 64-byte row-major local bind-pose matrix array |
 | `0x40` | u32 | Scene linking field. A zero value selects spatial scene registration on the normal world path. |
@@ -158,19 +160,111 @@ skinning transform `mul_row_major(inverse_bind[b], world[bone_to_node[b]])`.
   (`node_index: u16`, `draw_index: u16`, `_pad: u32`) binding rigid draws to
   their skeleton nodes.
 
-## Embedded animation clip directory
+## Embedded animation clips, tracks, and keyframes
 
 The same model descriptor contains a `u16` clip count at `+0x10` and
-the offset of the 56-byte clip records at `+0x48`. The first two `u32`
-fields per record are the stored clip hash and track count. At `+0x28`
-a 16-byte field contains a display name up to its first NUL. Use the hash
-for identity. The native string lookup at `0x4a3bf0` uses the
-case-sensitive FNV-1a variant, distinct from archive filename lookup.
+the offset of the 56-byte (`0x38`) clip records at `+0x48`. The native string
+lookup at `0x4a3bf0` uses the case-sensitive FNV-1a variant (`0x460070`),
+distinct from archive filename lookup, and resolves track `node_hash` values
+through the 8-byte `(node_hash: u32, node_index: u32)` table at `+0x2c` (count `+0x0c`,
+searched by `0x4a3b10`).
 
-The model at `0x30dc7` in entry 1384 has 58 clips beginning at
-descriptor-relative `0x1e20`. Names in those rows include `quadwalk`
-and `quadidle1`. The executable uses the clip table in animation
-initialization and resolves track hashes through the model's name table.
-The Rust `AnimationClips` parser validates the directory range and
-exposes the metadata. Keyframe encoding and interpolation remain future work.
+Each 56-byte clip record (relative to descriptor start unless noted) has layout:
+
+| Clip offset | Type | Meaning |
+|---|---|---|
+| `0x00` | u32 | Case-sensitive FNV-1a clip name hash |
+| `0x04` | u32 | Track count |
+| `0x08` | f32 | Clip duration in seconds |
+| `0x0c` | u32 | Initialized to `1` on disk across all 18,233 audited clips |
+| `0x10` | u32 | Extra-channel name count (number of tracks with bit `0x08`) |
+| `0x14` | u32 | **Clip-relative** offset to `extra_name_count` consecutive NUL-terminated extra-channel names (valid when `+0x10 > 0`) |
+| `0x18` | u16 | Initialized to `1` on disk across all 18,233 audited clips (copied to runtime loop counter) |
+| `0x1a` | u16 | `o20` event count |
+| `0x1c` | u32 | Descriptor-relative offset to `track_count` 16-byte track headers |
+| `0x20` | u32 | Descriptor-relative offset to `event_count` 8-byte `o20` event records |
+| `0x24` | u32 | Descriptor-relative base offset of keyframe channel payloads |
+| `0x28` | `[u8; 16]` | NUL-terminated display name hint |
+
+### Track headers, key entries, and channel masks
+
+Each 16-byte track header at `tracks_off + i * 16` stores:
+
+| Track offset | Type | Meaning |
+|---|---|---|
+| `0x00` | u32 | Target skeleton `node_hash` (resolved via `+0x2c`) |
+| `0x04` | u32 | Keyframe count (`>= 1` across all 385,008 audited tracks) |
+| `0x08` | u32 | `channel_mask` bitfield |
+| `0x0c` | u32 | Descriptor-relative offset to `key_count` 8-byte key entries |
+
+Each 8-byte key entry at `keys_off + k * 8` stores `(time_sec: f32, payload_rel: u32)`,
+where the keyframe's packed channel payload starts at `data_off + payload_rel`.
+
+Disassembly of `Scooby.exe` (`0x45e410`, `0x45e850`, `0x468d40`, `0x4693a0`)
+establishes the exact bit meanings and payload decoding order:
+
+1. Bit `0x04` (**Rotation**, 8 bytes): `[i16; 4]` quaternion in `xyzw` order,
+   decoded with Q1.14 scale `1.0 / 16384.0` (`6.103515625e-05` at `0x621990`).
+2. Bit `0x02` (**Translation**, 12 bytes): `[f32; 3]` `[x, y, z]`.
+3. Bit `0x01` (**Uniform scale**, 4 bytes): `f32` uniform scale factor `s`.
+4. Bit `0x08` (**Extra 4-float channel**, 16 bytes): `[f32; 4]` (e.g. `_SPHERE_Vulnerable*`,
+   `_SPHERE_Attack*`, or `Camera_Move` parameters).
+
+Across all 18,233 clips and 385,008 tracks in PC `Packfile.dat`, exactly **seven**
+`channel_mask` values occur:
+
+| `channel_mask` | Bits | Payload bytes/key | Audited track count |
+|---:|---|---:|---:|
+| `1` (`0x01`) | `S` | `4` | `1` |
+| `3` (`0x03`) | `T + S` | `16` | `2,383` |
+| `6` (`0x06`) | `R + T` | `20` | `374,270` |
+| `7` (`0x07`) | `R + T + S` | `24` | `1,937` |
+| `8` (`0x08`) | `Extra` | `16` | `32` |
+| `10` (`0x0a`) | `T + Extra` | `28` | `261` |
+| `14` (`0x0e`) | `R + T + Extra` | `36` | `6,124` |
+
+### Interpolation, matrix composition, and `o20` events
+
+- **Time wrapping (`0x45ef20` / `0x45ec30`)**: looping wraps `t` into
+  `[0, duration_sec)` via modulo (`t - floor(t / d) * d`); clamping clamps `t`
+  to `[0, duration_sec]`. Keyframe bracket lookup (`0x45f150`) selects
+  `keys[i] <= t < keys[i + 1]` and evaluates `keys[0]` or `keys[last]` directly
+  at or past the endpoints.
+- **Shortest-arc NLERP (`0x45e410` + `0x468d40`)**: rotation interpolation checks
+  `dot(qa, qb) < 0.0` (negating `qb` when negative), linearly interpolates
+  `qa + (qb_signed - qa) * alpha`, and normalizes via `2.0 / dot(q, q)` when
+  constructing the left-handed row-major D3D9 rotation matrix.
+- **Matrix composition (`0x45e410`)**: for every node targeted by a track in the
+  clip, `node_local[node_index]` is replaced with `S * R * T` where omitted
+  channels default to identity (`R = I`, `T = [0, 0, 0]`, `S = 1.0`). Nodes
+  without a track in the clip retain their bind-pose `node_local_matrices[i]`.
+  Hierarchy propagation (`0x4a4a10` -> `0x45c1d0`) computes
+  `world[i] = mul_row_major(local[i], world[parent])`.
+- **`o20` events**: each 8-byte record at `events_off` stores
+  `(time_sec: f32, event_id: u32)`, dispatched by `0x45ed50` / `0x45ee60` when
+  playback crosses `time_sec` (11,804 events audited in `Packfile.dat`).
+
+The model at `0x30dc7` in entry 1384 (`CharacterScooby`) has 58 clips beginning at
+descriptor-relative `0x1e20` (including `blink`, `block`, `quadwalk`, and `run`).
 [Native clip selection and track setup](../research/pc-resources.md#resource-classes-and-native-handlers)
+
+## Unresolved Assumptions & Open Questions
+
+- **Secondary hash table (`+0x0e` / `+0x30`)**: `0x4a3b10` selects between
+  `(+0x0c, +0x2c)` and `(+0x0e, +0x30)` via a boolean parameter; the exact
+  semantic role of the `+0x0e`/`+0x30` table (beyond node lookup) is not yet
+  mapped in Rust.
+- **Extra-channel (`0x08`) consumers**: while `0x45e723` interpolates the 4
+  extra floats (using `fabs` on the 4th component when `a.w > 0.0`, and skipping
+  interpolation when `a.w <= 0.0`) and `+0x10`/`+0x14` supplies names such as
+  `_SPHERE_Vulnerable*`, `_SPHERE_Attack*`, and `Camera_Move`, downstream
+  gameplay consumers (combat hit/hurt spheres and cutscene FOV overrides) are
+  outside the current model/viewer scope.
+- **Clip header fields `+0x0c` and `+0x18`**: both are `1` in all 18,233 audited
+  clips on disk (`+0x18` initializes the runtime loop counter at `0x45e902` and
+  `+0x0c` is incremented as an instance refcount at `0x45e8db`); whether other
+  builds or non-PC editions store non-unit values on disk is unknown.
+- **Multi-clip blending & `o20` event dispatch**: `0x45f240` implements weighted
+  pose blending/layering across multiple active clip instances and `0x45ed50`
+  dispatches `o20` event callbacks; the Rust viewer currently evaluates a single
+  active clip without cross-fade blending or gameplay event callbacks.

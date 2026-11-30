@@ -118,6 +118,14 @@ struct Cli {
     #[arg(long)]
     list_models: bool,
 
+    /// List embedded animation clips on the selected single model and exit
+    #[arg(long, conflicts_with = "level")]
+    list_clips: bool,
+
+    /// Name of the skeletal animation clip to play on the selected single model
+    #[arg(long, conflicts_with = "level")]
+    clip: Option<String>,
+
     /// Render offscreen and write an RGBA8 PNG screenshot instead of opening a window
     #[arg(long)]
     screenshot: Option<PathBuf>,
@@ -305,7 +313,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    let (scene, render_data, level_stats) = if cli.level {
+    let (mut scene, render_data, level_stats) = if cli.level {
         let options = LevelLoadOptions {
             primary,
             extra,
@@ -341,29 +349,23 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         (scene, render_data, Some(stats))
     } else {
         let model_name = cli.model.as_deref();
-        let (scene, render_data) = if cli.legacy_materials {
-            let scene = SceneData::from_sources_packfile(
-                &cli.packfile,
-                &primary,
-                &extra,
-                locale,
-                model_name,
-            )?;
-            (scene, SceneRenderData::default())
-        } else {
-            SceneData::from_sources_packfile_with_states(
-                &cli.packfile,
-                &primary,
-                &extra,
-                locale,
-                model_name,
-            )?
-        };
+        let (scene, render_data) = SceneData::load_from_sources(
+            &cli.packfile,
+            &primary,
+            &extra,
+            locale,
+            model_name,
+            !cli.legacy_materials,
+        )?;
         eprintln!(
-            "Loaded model '{}' ({} batches, {} textures, center={:?}, radius={:.3})",
+            "Loaded model '{}' ({} batches, {} textures, {} clips, center={:?}, radius={:.3})",
             scene.model_name,
             scene.batches.len(),
             scene.textures.len(),
+            render_data
+                .animation
+                .as_ref()
+                .map_or(0, |anim| anim.clips().len()),
             scene.center,
             scene.radius
         );
@@ -382,7 +384,38 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let SceneRenderData {
         materials,
         provenance,
+        mut animation,
+        ..
     } = render_data;
+
+    if cli.list_clips {
+        let summaries = animation
+            .as_ref()
+            .map(|anim| anim.clip_summaries())
+            .unwrap_or_default();
+        println!("Clips for '{}' ({}):", scene.model_name, summaries.len());
+        for clip in &summaries {
+            println!(
+                "  [{:2}] {:20} hash=0x{:08x} dur={:.4}s tracks={} events={}",
+                clip.index,
+                clip.name,
+                clip.hash,
+                clip.duration_sec,
+                clip.track_count,
+                clip.event_count
+            );
+        }
+        return Ok(());
+    }
+
+    if let Some(anim) = &mut animation {
+        anim.set_time_sec(cli.time);
+        if let Some(clip_name) = cli.clip.as_deref() {
+            anim.select_clip_by_name(clip_name)?;
+            anim.set_playing(true);
+            anim.apply_to_scene(&mut scene)?;
+        }
+    }
 
     if cli.inspect {
         print_center_inspection(&camera, &scene, &materials, &provenance);
@@ -452,6 +485,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 diagnostic_mode,
                 level_stats,
                 time_sec: cli.time,
+                animation,
             },
         )?;
     }

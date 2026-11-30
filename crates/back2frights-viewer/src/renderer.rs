@@ -21,6 +21,7 @@ use winit::{
 
 use crate::{
     ViewerError,
+    animation::AnimatedModel,
     inspect::{SceneHit, pick_scene},
     material::{
         AddressMode, CullMode, DepthTest, DiagnosticMode, FilterMode, MaterialMode,
@@ -863,7 +864,7 @@ impl GpuRenderer {
                 let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some(&format!("batch-vb-{idx}")),
                     contents: bytemuck::cast_slice(&batch.vertices),
-                    usage: wgpu::BufferUsages::VERTEX,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                 });
                 let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some(&format!("batch-ib-{idx}")),
@@ -993,6 +994,24 @@ impl GpuRenderer {
 
     fn material_binding_count(&self) -> usize {
         self.material_bindings.len()
+    }
+
+    fn update_vertices(&mut self, scene: &SceneData, dirty_batches: &[usize]) {
+        for &idx in dirty_batches {
+            let Some(scene_batch) = scene.batches.get(idx) else {
+                continue;
+            };
+            let Some(gpu_batch) = self.batches.get_mut(idx) else {
+                continue;
+            };
+            let bytes = bytemuck::cast_slice(&scene_batch.vertices);
+            if !bytes.is_empty() && bytes.len() as u64 <= gpu_batch.vertex_buffer.size() {
+                self.queue.write_buffer(&gpu_batch.vertex_buffer, 0, bytes);
+            }
+            if gpu_batch.pipeline.blend.is_some() {
+                gpu_batch.center = batch_center(scene_batch);
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1410,17 +1429,23 @@ pub struct WindowOptions {
     pub diagnostic_mode: DiagnosticMode,
     pub level_stats: Option<LevelLoadStats>,
     pub time_sec: f32,
+    pub animation: Option<AnimatedModel>,
 }
 
 /// Open an interactive native window with custom camera and diagnostic settings.
 pub fn run_window_with_render_options(
-    scene: SceneData,
+    mut scene: SceneData,
     width: u32,
     height: u32,
     options: &WindowOptions,
 ) -> Result<(), ViewerError> {
     if width == 0 || height == 0 {
         return Err(ViewerError::InvalidDimensions { width, height });
+    }
+    if let Some(anim) = &options.animation
+        && anim.active_clip().is_some()
+    {
+        anim.apply_to_scene(&mut scene)?;
     }
 
     let event_loop = EventLoop::new()?;
@@ -1598,6 +1623,7 @@ struct ViewerApp<'options> {
     level_stats: Option<&'options LevelLoadStats>,
     diagnostic_mode: DiagnosticMode,
     elapsed_time: f32,
+    animation: Option<AnimatedModel>,
     state: Option<WindowState>,
     fatal_error: Option<ViewerError>,
 }
@@ -1628,6 +1654,7 @@ impl<'options> ViewerApp<'options> {
             } else {
                 0.0
             },
+            animation: options.animation.clone(),
             state: None,
             fatal_error: None,
         }
@@ -1738,6 +1765,19 @@ impl<'options> ViewerApp<'options> {
             return;
         };
 
+        if let Some(anim) = &mut self.animation
+            && anim.advance(dt)
+        {
+            if let Err(err) = anim.apply_to_scene(&mut self.scene) {
+                self.fatal_error = Some(err);
+                event_loop.exit();
+                return;
+            }
+            state
+                .renderer
+                .update_vertices(&self.scene, anim.animated_scene_batches());
+        }
+
         let output = match state.surface.get_current_texture() {
             Ok(frame) => frame,
             Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
@@ -1804,10 +1844,33 @@ impl<'options> ViewerApp<'options> {
         };
         if keep_animating
             || state.renderer.has_animated_materials
+            || self
+                .animation
+                .as_ref()
+                .is_some_and(AnimatedModel::is_playing)
             || self.max_frames.is_some()
             || self.diagnostics.is_some()
         {
             state.window.request_redraw();
+        }
+    }
+
+    fn sync_animation_pose(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(anim) = &self.animation else {
+            return;
+        };
+        if let Err(err) = anim.apply_to_scene(&mut self.scene) {
+            self.fatal_error = Some(err);
+            event_loop.exit();
+            return;
+        }
+        let dirty_batches = anim.animated_scene_batches().to_vec();
+        let title = (self.diagnostics.is_none()).then(|| self.window_title());
+        if let Some(state) = &mut self.state {
+            state.renderer.update_vertices(&self.scene, &dirty_batches);
+            if let Some(title) = title {
+                state.window.set_title(&title);
+            }
         }
     }
 
@@ -1830,14 +1893,21 @@ impl<'options> ViewerApp<'options> {
 
     fn window_title(&self) -> String {
         let name = &self.scene.model_name;
-        if self.diagnostic_mode == DiagnosticMode::Lit {
-            format!("Back2Frights Viewer — {name}")
-        } else {
-            format!(
-                "Back2Frights Viewer — {name} | {}",
-                self.diagnostic_mode.name()
-            )
+        let mut title = format!("Back2Frights Viewer — {name}");
+        if let Some(anim) = &self.animation
+            && let Some(clip) = anim.active_clip()
+        {
+            let state = if anim.is_playing() {
+                "playing"
+            } else {
+                "paused"
+            };
+            title.push_str(&format!(" | clip: {} ({state})", clip.name));
         }
+        if self.diagnostic_mode != DiagnosticMode::Lit {
+            title.push_str(&format!(" | {}", self.diagnostic_mode.name()));
+        }
+        title
     }
 }
 
@@ -1957,17 +2027,67 @@ impl ApplicationHandler for ViewerApp<'_> {
                                 self.last_cursor = None;
                                 self.request_redraw();
                             }
-                            KeyCode::Space
-                                if !event.repeat && self.camera.mode() == CameraMode::Orbit =>
-                            {
-                                self.camera.turntable = !self.camera.turntable;
-                                self.last_tick = Instant::now();
-                                self.request_redraw();
+                            KeyCode::Space if !event.repeat => {
+                                if let Some(anim) = &mut self.animation
+                                    && anim.has_clips()
+                                {
+                                    let playing = anim.toggle_playing();
+                                    if let Some(clip) = anim.active_clip() {
+                                        eprintln!(
+                                            "Animation {} ({}) {}",
+                                            clip.name,
+                                            if playing { "playing" } else { "paused" },
+                                            anim.time_sec()
+                                        );
+                                    }
+                                    self.sync_animation_pose(event_loop);
+                                    self.last_tick = Instant::now();
+                                    self.request_redraw();
+                                } else if self.camera.mode() == CameraMode::Orbit {
+                                    self.camera.turntable = !self.camera.turntable;
+                                    self.last_tick = Instant::now();
+                                    self.request_redraw();
+                                }
+                            }
+                            KeyCode::BracketLeft if !event.repeat => {
+                                if let Some(anim) = &mut self.animation
+                                    && let Some(clip) = anim.cycle_clip(-1)
+                                {
+                                    eprintln!(
+                                        "Selected clip '{}' ({:.3}s, {} tracks)",
+                                        clip.name,
+                                        clip.duration_sec,
+                                        clip.tracks.len()
+                                    );
+                                    self.sync_animation_pose(event_loop);
+                                    self.last_tick = Instant::now();
+                                    self.request_redraw();
+                                }
+                            }
+                            KeyCode::BracketRight if !event.repeat => {
+                                if let Some(anim) = &mut self.animation
+                                    && let Some(clip) = anim.cycle_clip(1)
+                                {
+                                    eprintln!(
+                                        "Selected clip '{}' ({:.3}s, {} tracks)",
+                                        clip.name,
+                                        clip.duration_sec,
+                                        clip.tracks.len()
+                                    );
+                                    self.sync_animation_pose(event_loop);
+                                    self.last_tick = Instant::now();
+                                    self.request_redraw();
+                                }
                             }
                             _ => {}
                         }
+                        let anim_uses_space = self
+                            .animation
+                            .as_ref()
+                            .is_some_and(AnimatedModel::has_clips);
                         if self.camera.mode() == CameraMode::FreeFly
                             && is_free_fly_movement_key(code)
+                            && !(anim_uses_space && code == KeyCode::Space)
                         {
                             if !was_moving {
                                 self.last_tick = Instant::now();

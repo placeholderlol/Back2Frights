@@ -4,12 +4,19 @@ use super::{
     u16_le, u32_le,
 };
 
-const IDENTITY_MATRIX: [f32; 16] = [
+pub(crate) const IDENTITY_MATRIX: [f32; 16] = [
     1.0, 0.0, 0.0, 0.0, //
     0.0, 1.0, 0.0, 0.0, //
     0.0, 0.0, 1.0, 0.0, //
     0.0, 0.0, 0.0, 1.0,
 ];
+
+/// Mapping from a case-sensitive FNV-1a node name hash to a skeleton node index.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NodeHashEntry {
+    pub node_hash: u32,
+    pub node_index: usize,
+}
 
 /// Attachment binding a draw record to a skeleton node.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -176,6 +183,7 @@ pub struct Model<'a> {
     mesh: MeshBuffers<'a>,
     scene_link_offset: u32,
     draws: Vec<DrawRecord<'a>>,
+    node_hashes: Vec<NodeHashEntry>,
     node_parents: Vec<i16>,
     node_local_matrices: Vec<[f32; 16]>,
     attachments: Vec<Attachment>,
@@ -199,15 +207,19 @@ impl<'a> Model<'a> {
         let draw_count = usize::from(u16_le(&descriptor[0x04..]));
         let node_count = usize::from(u16_le(&descriptor[0x06..]));
         let attachment_count = usize::from(u16_le(&descriptor[0x08..]));
+        let node_hash_count = usize::from(u16_le(&descriptor[0x0c..]));
         let material_count = usize::from(u16_le(&descriptor[0x1a..]));
 
         let draw_off = u32_le(&descriptor[0x24..]) as usize;
         let attachment_off = u32_le(&descriptor[0x28..]) as usize;
+        let node_hash_off = u32_le(&descriptor[0x2c..]) as usize;
         let node_parents_off = u32_le(&descriptor[0x34..]) as usize;
         let node_local_matrices_off = u32_le(&descriptor[0x38..]) as usize;
         let scene_link_offset = u32_le(&descriptor[0x40..]);
         let material_off = u32_le(&descriptor[0x44..]) as usize;
 
+        let node_hashes =
+            parse_node_hashes(descriptor, node_hash_off, node_hash_count, node_count)?;
         let node_parents = parse_node_parents(descriptor, node_parents_off, node_count)?;
         let node_local_matrices = parse_matrices(descriptor, node_local_matrices_off, node_count)?;
         let attachments = parse_attachments(
@@ -239,6 +251,7 @@ impl<'a> Model<'a> {
             mesh,
             scene_link_offset,
             draws,
+            node_hashes,
             node_parents,
             node_local_matrices,
             attachments,
@@ -265,6 +278,19 @@ impl<'a> Model<'a> {
         &self.draws
     }
 
+    /// Node name hash to skeleton node index pairs (`+0x2c`, count `+0x0c`).
+    pub fn node_hashes(&self) -> &[NodeHashEntry] {
+        &self.node_hashes
+    }
+
+    /// Resolve a case-sensitive FNV-1a node hash to its skeleton node index.
+    pub fn find_node_by_hash(&self, node_hash: u32) -> Option<usize> {
+        self.node_hashes
+            .iter()
+            .find(|entry| entry.node_hash == node_hash)
+            .map(|entry| entry.node_index)
+    }
+
     pub fn node_parents(&self) -> &[i16] {
         &self.node_parents
     }
@@ -281,18 +307,32 @@ impl<'a> Model<'a> {
         &self.materials
     }
 
+    /// Compute row-major world matrices from `node_local` transforms.
+    ///
+    /// Matches `0x45c1d0` (`world[i] = mul_row_major(local[i], world[parent])`).
+    pub fn resolve_world_matrices(
+        &self,
+        node_local: &[[f32; 16]],
+    ) -> Result<Vec<[f32; 16]>, GraphicsError> {
+        if node_local.len() != self.node_parents.len() {
+            return Err(GraphicsError::MeshDescriptor);
+        }
+        let mut world = vec![None; node_local.len()];
+        for i in 0..node_local.len() {
+            resolve_world_matrix(i, &self.node_parents, node_local, &mut world);
+        }
+        Ok(world
+            .into_iter()
+            .map(|mat| mat.expect("resolved world matrix"))
+            .collect())
+    }
+
     /// Compute row-major bind-pose world matrices for all skeleton nodes.
     ///
     /// Matches `0x45c1d0` (`world[i] = mul_row_major(local[i], world[parent])`).
     pub fn bind_pose_world_matrices(&self) -> Vec<[f32; 16]> {
-        let mut world = vec![None; self.node_local_matrices.len()];
-        for i in 0..self.node_local_matrices.len() {
-            resolve_world_matrix(i, &self.node_parents, &self.node_local_matrices, &mut world);
-        }
-        world
-            .into_iter()
-            .map(|mat| mat.expect("resolved world matrix"))
-            .collect()
+        self.resolve_world_matrices(&self.node_local_matrices)
+            .expect("bind pose matches node_parents length")
     }
 
     /// Return the skeleton node index attached to `draw_index`, if any.
@@ -309,6 +349,30 @@ impl<'a> Model<'a> {
         &self,
         draw_index: usize,
         batch_index: usize,
+    ) -> Result<Vec<DecodedVertex>, GraphicsError> {
+        let world = self.bind_pose_world_matrices();
+        self.decode_batch_vertices_inner(draw_index, batch_index, &world)
+    }
+
+    /// Decode all triangle-list vertices (`primitive_count * 3`) for a single batch
+    /// using an externally evaluated `node_world` pose.
+    pub fn decode_batch_vertices_with_world(
+        &self,
+        draw_index: usize,
+        batch_index: usize,
+        node_world: &[[f32; 16]],
+    ) -> Result<Vec<DecodedVertex>, GraphicsError> {
+        if node_world.len() != self.node_local_matrices.len() {
+            return Err(GraphicsError::MeshDescriptor);
+        }
+        self.decode_batch_vertices_inner(draw_index, batch_index, node_world)
+    }
+
+    fn decode_batch_vertices_inner(
+        &self,
+        draw_index: usize,
+        batch_index: usize,
+        world: &[[f32; 16]],
     ) -> Result<Vec<DecodedVertex>, GraphicsError> {
         let draw = self
             .draws
@@ -330,7 +394,6 @@ impl<'a> Model<'a> {
             .ok_or(GraphicsError::MeshDescriptor)?;
         let layout = VertexLayout::from_elements(decl_elements, buffer.vertex_stride)?;
 
-        let world = self.bind_pose_world_matrices();
         let skin_context = if draw.is_skinned() {
             let skin = draw.skin.as_ref().ok_or(GraphicsError::MeshDescriptor)?;
             let palette = skin
@@ -546,6 +609,28 @@ fn read_blend_weights(v: &[u8], layout: BlendWeightLayout) -> (usize, [f32; 4]) 
             (4, [w0, w1, w2, w3])
         }
     }
+}
+
+fn parse_node_hashes(
+    descriptor: &[u8],
+    offset: usize,
+    count: usize,
+    node_count: usize,
+) -> Result<Vec<NodeHashEntry>, GraphicsError> {
+    let rows = slice_records::<8>(descriptor, offset, count)?;
+    let mut entries = Vec::with_capacity(count);
+    for row in rows {
+        let node_hash = u32_le(row);
+        let node_index = u32_le(&row[4..]) as usize;
+        if node_index >= node_count {
+            return Err(GraphicsError::MeshDescriptor);
+        }
+        entries.push(NodeHashEntry {
+            node_hash,
+            node_index,
+        });
+    }
+    Ok(entries)
 }
 
 fn parse_node_parents(
@@ -987,7 +1072,7 @@ fn resolve_world_matrix(
     world
 }
 
-fn mul_row_major(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
+pub(crate) fn mul_row_major(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
     let mut out = [0.0_f32; 16];
     for r in 0..4 {
         for c in 0..4 {
