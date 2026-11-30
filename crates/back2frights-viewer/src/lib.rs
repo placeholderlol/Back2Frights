@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod collision;
 pub mod inspect;
 pub mod material;
 mod pc_material;
@@ -17,8 +18,8 @@ use back2frights_packfile::assets::{
 use thiserror::Error;
 
 pub use renderer::{
-    Camera, CameraMode, CameraOptions, DEFAULT_HEIGHT, DEFAULT_PITCH_DEG, DEFAULT_WIDTH,
-    DEFAULT_YAW_DEG, angles_from_forward, forward_from_angles, render_offscreen,
+    Camera, CameraMode, CameraOptions, CollisionRenderMode, DEFAULT_HEIGHT, DEFAULT_PITCH_DEG,
+    DEFAULT_WIDTH, DEFAULT_YAW_DEG, angles_from_forward, forward_from_angles, render_offscreen,
     render_offscreen_with_options, right_from_forward, run_window, run_window_with_options,
     write_png,
 };

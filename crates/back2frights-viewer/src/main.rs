@@ -3,12 +3,13 @@
 use std::{path::PathBuf, time::Instant};
 
 use back2frights_viewer::{
-    CameraMode, CameraOptions, DEFAULT_HEIGHT, DEFAULT_PITCH_DEG, DEFAULT_WIDTH, DEFAULT_YAW_DEG,
-    HunkSelector, LevelLoadOptions, SceneData, SceneSource, list_sources_from_packfile,
+    CameraMode, CameraOptions, CollisionRenderMode, DEFAULT_HEIGHT, DEFAULT_PITCH_DEG,
+    DEFAULT_WIDTH, DEFAULT_YAW_DEG, HunkSelector, LevelLoadOptions, SceneData, SceneSource,
+    list_sources_from_packfile,
     material::DiagnosticMode,
     renderer::{
         Camera, OrbitOptions, SceneCounts, WindowOptions, print_center_inspection,
-        render_offscreen_with_stats_at_time, run_window_with_render_options,
+        render_offscreen_with_collision, run_window_with_render_options,
     },
     scene::SceneRenderData,
     write_png,
@@ -19,6 +20,7 @@ use clap::{ArgGroup, Parser, ValueEnum};
 enum CliCameraMode {
     Orbit,
     Fly,
+    Walk,
 }
 
 impl From<CliCameraMode> for CameraMode {
@@ -26,6 +28,7 @@ impl From<CliCameraMode> for CameraMode {
         match mode {
             CliCameraMode::Orbit => Self::Orbit,
             CliCameraMode::Fly => Self::FreeFly,
+            CliCameraMode::Walk => Self::Walk,
         }
     }
 }

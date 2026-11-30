@@ -2,7 +2,10 @@ use std::{collections::BTreeMap, error::Error, io};
 
 use back2frights_packfile::{
     Packfile,
-    assets::{AnimationClips, EntityPlacement, HunkFile, Manifest, MeshBuffers, Model, Texture2d},
+    assets::{
+        AnimationClips, ClankBody, ClankChunkVersion, EntityPlacement, HunkFile, Manifest,
+        MeshBuffers, Model, Texture2d,
+    },
 };
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -29,6 +32,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut entity_transforms = 0;
     let mut entity_model_refs = 0;
     let mut entity_links = 0;
+    let mut clank_bodies_043100 = 0;
+    let mut clank_bodies_044100 = 0;
+    let mut clank_shapes = 0;
+    let mut clank_vertices = 0;
+    let mut clank_triangles = 0;
     for entry in entries {
         let bytes = pack.read_entry(entry.index, 32 * 1024 * 1024)?;
         let format = match bytes.as_slice() {
@@ -88,6 +96,40 @@ fn main() -> Result<(), Box<dyn Error>> {
                                 entity_model_refs += entity.model_stems().len();
                             }
                         }
+                        b"ClankBodyTemplate" => {
+                            let body = ClankBody::parse(&resource).map_err(|error| {
+                                let name = String::from_utf8_lossy(resource.name);
+                                io::Error::other(format!("entry {} {name}: {error}", entry.index))
+                            })?;
+                            match body.version {
+                                ClankChunkVersion::V043100 => clank_bodies_043100 += 1,
+                                ClankChunkVersion::V044100 => clank_bodies_044100 += 1,
+                            }
+                            clank_shapes += body.shapes.len();
+                            for shape in &body.shapes {
+                                clank_vertices += shape.vertices.len();
+                                clank_triangles += shape.indices.len();
+                                for v in &shape.vertices {
+                                    if !v.iter().all(|c| c.is_finite()) {
+                                        return Err(io::Error::other(format!(
+                                            "entry {} {}: non-finite collision vertex",
+                                            entry.index, body.name
+                                        ))
+                                        .into());
+                                    }
+                                    for axis in 0..3 {
+                                        let delta = (v[axis] - shape.aabb_center[axis]).abs();
+                                        if delta > shape.aabb_half_extents[axis] + 0.05 {
+                                            return Err(io::Error::other(format!(
+                                                "entry {} {}: vertex outside shape AABB",
+                                                entry.index, body.name
+                                            ))
+                                            .into());
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         _ => (),
                     }
                 }
@@ -133,5 +175,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("entity transforms\t{entity_transforms}");
     println!("entity model refs\t{entity_model_refs}");
     println!("entity links\t{entity_links}");
+    println!(
+        "clank bodies\t{}\t(0x043100: {clank_bodies_043100}, 0x044100: {clank_bodies_044100})",
+        clank_bodies_043100 + clank_bodies_044100
+    );
+    println!("clank shapes\t{clank_shapes}");
+    println!("clank vertices\t{clank_vertices}");
+    println!("clank triangles\t{clank_triangles}");
     Ok(())
 }

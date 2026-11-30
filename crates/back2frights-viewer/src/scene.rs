@@ -536,7 +536,7 @@ impl SceneData {
         stats.unique_models_used = used_model_indices.len();
         stats.regions_loaded = loaded_regions.len();
         let mut missing_textures = HashSet::new();
-        let (scene, materials) = Self::build_model_instances(
+        let (mut scene, materials) = Self::build_model_instances(
             scene_name,
             &instances,
             textures,
@@ -544,6 +544,7 @@ impl SceneData {
             &mut missing_textures,
             use_pc_states,
         )?;
+        scene.collision_world = crate::collision::extract_level_collision(&parsed_hunks, aliases)?;
         Ok((scene, stats, materials))
     }
 
@@ -571,16 +572,23 @@ impl SceneData {
 
         let primary = HunkFile::parse(primary_hunk)?;
         let (resolved_name, model) = select_model(&primary, model_name)?;
+        let mut parsed_hunks = vec![primary];
+        for bytes in extra_hunks {
+            parsed_hunks.push(HunkFile::parse(bytes)?);
+        }
         let mut missing_set = HashSet::new();
 
-        Self::build_model_instances(
-            resolved_name,
+        let (mut scene, render_data) = Self::build_model_instances(
+            resolved_name.clone(),
             &[ModelInstance::identity(&model)],
             textures,
             &texture_map,
             &mut missing_set,
             use_pc_states,
-        )
+        )?;
+        scene.collision_world =
+            crate::collision::extract_single_model_collision(&parsed_hunks, &resolved_name)?;
+        Ok((scene, render_data))
     }
 
     /// Build a [`SceneData`] from a single parsed [`Model`] and pre-loaded textures.
