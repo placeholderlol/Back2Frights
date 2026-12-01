@@ -1,38 +1,187 @@
 # Back2Frights
 
-Back2Frights is an independent open-source compatibility engine project for the PC release of *Scooby-Doo! First Frights*. Players will supply their own copy of the original game. The project will distribute its independently authored work and keep original game files, artwork, and code outside the repository and releases.
+> **An independent, open-source Rust + `wgpu` (Vulkan) compatibility engine for the PC release of *Scooby-Doo! First Frights*.**
 
-The first implemented component is a Rust library and command-line reader for the original PC packfile. To enumerate entries from a local install:
+![Rust](https://img.shields.io/badge/Rust-native-orange?logo=rust)
+![wgpu](https://img.shields.io/badge/Renderer-wgpu%20%2F%20Vulkan-blue)
+![Packfile](https://img.shields.io/badge/Packfile%20Audit-1%2C603%20%2F%201%2C603-brightgreen)
+![Tests](https://img.shields.io/badge/Workspace%20Tests-58%20passing-brightgreen)
+![License](https://img.shields.io/badge/License-GPL--3.0--or--later-lightgrey)
 
-```sh
-cargo run --locked --bin packfile -- list /path/to/pc/Packfile.dat --json
+<p align="center">
+  <img src="docs/screenshots/e2-l1-street.png" alt="E2_L1 Carnival Street rendered natively in Back2Frights" width="100%" />
+  <br />
+  <em><code>E2_L1_LOAD_01</code> Carnival Street rendered natively on GNU/Linux via <code>back2frights-viewer</code> (<code>wgpu</code> + Vulkan on AMD Radeon RX 6650 XT) from a user-supplied PC <code>Packfile.dat</code>.</em>
+</p>
+
+Back2Frights is a clean-room reimplementation aimed at running *Scooby-Doo! First Frights* natively on GNU/Linux and Windows—preserving the original presentation in **classic mode** while paving the way for **enhanced PBR/ray-traced graphics**, **Rhai scripting & mods**, and an **integrated 3D level and campaign editor**. Players supply their own copy of the original PC game; no proprietary game files, artwork, or original code are distributed in this repository.
+
+---
+
+## How Far In Are We?
+
+Back2Frights has moved past archive research and single-model rendering into **full multi-region 3D level rendering with decoded PC `.fxo` shader techniques**, and is now building out core world systems (skeletal animation, region visibility triggers, collision, and original lighting/fog).
+
+### Engine Milestone Progress
+
+| Phase | Status | Progress | Highlights |
+| :--- | :---: | :---: | :--- |
+| **1. Archive & Asset Pipeline** | ✅ Done | `██████████` 100% | `Packfile.dat` reader, FNV-1a lookup, `.files` chains, `.hnk` containers, RGBA8 texture decoding, `RenderModelTemplate`, `EntityPlacement` |
+| **2. Classic 3D Renderer & Shaders** | ✅ Done | `█████████░` 90% | Native `wgpu` Vulkan viewer, multi-region levels, PC draw queues/blend/cull states, all 13 `.fxo` effects decoded (`Standard`, `UvAnim`, `Sky`, `Specular`, `WaterWii`), live diagnostics |
+| **3. World Systems** | 🚧 Active | `████░░░░░░` 40% | Skeletal animation, region visibility/triggers, `ClankBodyTemplate` collision, and original SH lighting & fog actively underway on `feat/world-systems` |
+| **4. Audio, Scripts & Gameplay** | 📋 Next | `░░░░░░░░░░` 0% | `SqueakSample`/`SqueakStream` audio, `LiteScript`, `NavNetwork`, UI/fonts, player controls, saves, and Windows build verification |
+| **5. Enhanced Graphics (PBR / RT)** | 📋 Planned | `░░░░░░░░░░` 0% | Physically based rendering path alongside classic mode, plus optional hardware ray tracing |
+| **6. Modding & 3D Level Editor** | 📋 Planned | `░░░░░░░░░░` 0% | Rhai scripting API, mod loading workflow, and integrated 3D level & campaign editor |
+
+### Architecture & Status Map
+
+```mermaid
+flowchart LR
+    classDef done fill:#1b4332,stroke:#40916c,color:#ffffff
+    classDef wip fill:#7f4f24,stroke:#ddb892,color:#ffffff
+    classDef planned fill:#2b2d42,stroke:#8d99ae,color:#e0e1dd
+
+    PF["Packfile.dat<br/>1,603 entries"]:::done --> MAN[".files Manifests<br/>628 chains"]:::done
+    PF --> HNK[".hnk Containers<br/>624 archives"]:::done
+    PF --> FXO[".fxo Shaders<br/>13 techniques"]:::done
+
+    HNK --> TEX["Textures<br/>13,833 decoded"]:::done
+    HNK --> MDL["Models & Meshes<br/>6,604 models"]:::done
+    HNK --> ENT["EntityPlacement<br/>22,805 instances"]:::done
+
+    TEX & MDL & ENT & FXO --> VIEW["wgpu Vulkan Renderer<br/>Levels · Models · Diagnostics"]:::done
+
+    HNK --> ANIM["Skeletal Animation<br/>18,233 clips"]:::wip
+    HNK --> REG["Region Triggers<br/>& Visibility"]:::wip
+    HNK --> COL["Clank Collision<br/>& Physics"]:::wip
+    HNK --> LIT["Original Fog &<br/>SH / Dynamic Lights"]:::wip
+
+    ANIM & REG & COL & LIT --> PLAY["Playable Classic Runtime<br/>Audio · Input · Saves"]:::planned
+    PLAY --> ENH["Enhanced PBR / RT<br/>Rhai Mods · 3D Editor"]:::planned
 ```
 
-The [reader guide](docs/packfile-cli.md) covers inspection, extraction and use from Rust, and [the native model viewer guide](docs/viewer.md) covers inspecting and rendering 3D models. The [format specification](docs/formats/pc-packfile.md) explains the underlying evidence. Track current work and open questions in [PROGRESS.md](PROGRESS.md).
+<details>
+<summary><strong>Verified Corpus Audit Numbers (100% of fingerprinted PC <code>Packfile.dat</code>)</strong></summary>
 
-The model and level viewer now uses the PC archive's draw queues for cutout, transparency, additive effects, culling, and depth writes. Use its live diagnostics and the same camera flags for before-and-after captures. [Viewer controls and comparison commands](docs/viewer.md)
+| Asset Class | Audited Count | Status |
+| :--- | ---: | :--- |
+| Packfile directory entries | `1,603 / 1,603` (0 unknown) | Byte-verified via SHA-256 stream check |
+| `.files` manifests / `.hnk` hunks / `.fxo` shaders | `628` / `624` / `351` (13 unique) | Parsed & verified |
+| `RenderTextureSet` textures | `13,833` (`9,384` DXT1, `4,293` DXT5, `151` BGRA8, `5` RGB565) | Pure-Rust RGBA8 decode |
+| `RenderModelTemplate` models | `6,604` (`70,606` batches, `17,153` materials, `18,233` anim clips) | Full draw/material/skin/skeleton parse |
+| `EntityPlacement` resources | `290 / 290` (`22,805` entities, `22,702` transforms, `6,993` `.scene` refs) | RH-to-D3D9 world transform verified |
+
+</details>
+
+---
 
 ## Screenshots
 
-These renders were captured natively on GNU/Linux using `back2frights-viewer` (`wgpu` + Vulkan on AMD Radeon RX 6650 XT / RADV) from a user-supplied PC `Packfile.dat`, while original game files remain outside the repository. See [the native model viewer guide](docs/viewer.md) for usage details.
+All renders below were captured natively on GNU/Linux using `back2frights-viewer` (`wgpu` + Vulkan on AMD Radeon RX 6650 XT / RADV) from a user-supplied PC `Packfile.dat`.
 
-![CharacterScooby three-quarter view](docs/screenshots/scooby-3q.png)
-*`CharacterScooby` — three-quarter view (`--yaw 35 --pitch 15`)*
+### 3D Levels & Shader Techniques
 
-![CharacterScooby front view](docs/screenshots/scooby-front.png)
-*`CharacterScooby` — front view (`--yaw 0 --pitch 10`)*
+<table>
+  <tr>
+    <td width="50%">
+      <img src="docs/screenshots/e2-l1-canal.png" alt="E2_L1 Sewer Canal with waterwii and diffuse_uvanim" />
+      <br />
+      <strong><code>E2_L1_LOAD_02</code> Sewer Canal</strong> — <code>waterwii</code> reflective canal water &amp; puddles + <code>diffuse_uvanim</code> animated waterfall.
+    </td>
+    <td width="50%">
+      <img src="docs/screenshots/e1-l1-school.png" alt="E1_L1 High School Corridor" />
+      <br />
+      <strong><code>E1_L1_LOAD_09</code> High School</strong> — 84 placed entity instances, arched hallways, lockers, and translucent window shafts.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <img src="docs/screenshots/e2-l1-all-regions.png" alt="E2_L1 Full Multi-Region Overview" />
+      <br />
+      <strong><code>E2_L1 --all-regions</code></strong> — Full multi-region level assembly: 15 hunks, 9 region models, 197 placed instances, and 640 textures.
+    </td>
+    <td width="50%">
+      <img src="docs/screenshots/e2-l1-street-normals.png" alt="E2_L1 Street Normals Diagnostic View" />
+      <br />
+      <strong>Built-in Diagnostics (<code>--view normals</code>)</strong> — Real-time debug views (<code>normals</code>, <code>batches</code>, <code>uv</code>, <code>depth</code>, <code>blend</code>) plus center-ray batch inspection.
+    </td>
+  </tr>
+</table>
 
-![CharacterScoobyNunchucks three-quarter view](docs/screenshots/scooby-nunchucks.png)
-*`CharacterScoobyNunchucks` — three-quarter view (`--yaw 35 --pitch 15`)*
+### Character Models
 
-## Goals
+<table>
+  <tr>
+    <td width="33%" align="center">
+      <img src="docs/screenshots/scooby-3q.png" alt="CharacterScooby three-quarter view" />
+      <br />
+      <em><code>CharacterScooby</code> — 3/4 view</em>
+    </td>
+    <td width="33%" align="center">
+      <img src="docs/screenshots/scooby-front.png" alt="CharacterScooby front view" />
+      <br />
+      <em><code>CharacterScooby</code> — front view</em>
+    </td>
+    <td width="33%" align="center">
+      <img src="docs/screenshots/scooby-nunchucks.png" alt="CharacterScoobyNunchucks three-quarter view" />
+      <br />
+      <em><code>CharacterScoobyNunchucks</code></em>
+    </td>
+  </tr>
+</table>
 
-- Run the PC game natively on GNU/Linux and Windows with an engine written in Rust.
-- Use wgpu with a Vulkan rendering path and improve frame times and frame pacing.
-- Provide a classic graphics mode that preserves the original presentation and an enhanced mode with physically based rendering and optional hardware ray tracing.
-- Support mods and Rhai scripting, with an integrated 3D editor for creating levels and campaigns.
+---
 
-Use the [architecture notes](ARCHITECTURE.md) for technical direction, the [roadmap](ROADMAP.md) for milestone order, and [AGENTS.md](AGENTS.md) for the shared Codex and Google Antigravity workflow.
+## Quick Start
+
+Point the tools at your local PC `Packfile.dat` (kept read-only outside this repository):
+
+```sh
+# 1. Inspect the PC packfile directory as JSON
+cargo run --locked --bin packfile -- list /path/to/pc/Packfile.dat --json
+
+# 2. Fly through the E2_L1 Carnival Street in an interactive Vulkan window
+cargo run --locked --release -p back2frights-viewer -- \
+  --packfile /path/to/pc/Packfile.dat \
+  --manifest E2_L1_LOAD_01 --extra-manifest E2_L1 --level --camera fly
+
+# 3. Load an entire multi-region level at once
+cargo run --locked --release -p back2frights-viewer -- \
+  --packfile /path/to/pc/Packfile.dat \
+  --manifest E2_L1 --level --all-regions
+
+# 4. Inspect a single character model
+cargo run --locked --release -p back2frights-viewer -- \
+  --packfile /path/to/pc/Packfile.dat \
+  --hunk ScoobyClassic --model CharacterScooby
+
+# 5. Run the synthetic test suite (no original game files required)
+cargo test --workspace --locked
+```
+
+> **Interactive controls:** `Tab` toggles Orbit / Free-Fly, `WASD` + mouse moves in Free-Fly, `V` cycles diagnostic views, `I` inspects the batch under the crosshair, `F3` toggles live stats, and `P` prints reproducible camera flags. See [docs/viewer.md](docs/viewer.md) for the full reference.
+
+---
+
+## Goals & Principles
+
+- **Native Rust + Vulkan:** Run the PC release natively on GNU/Linux and Windows via `wgpu` with smooth, measurable frame pacing.
+- **Classic & Enhanced Modes:** Reproduce the original presentation faithfully in classic mode, and offer an optional enhanced mode with physically based rendering and hardware ray tracing.
+- **Modding & Creation:** First-class Rhai scripting and an integrated 3D level & campaign editor powered by the same runtime.
+- **Clean-Room & Open Source:** Independently authored code tested with synthetic fixtures; original game assets stay strictly on the player's machine.
+
+## Documentation
+
+| Document | Purpose |
+| :--- | :--- |
+| [PROGRESS.md](PROGRESS.md) | Detailed milestone log, verification commands, and open questions |
+| [ROADMAP.md](ROADMAP.md) | Long-term milestone order from first scene to 3D campaign editor |
+| [ARCHITECTURE.md](ARCHITECTURE.md) | Engine boundaries, rendering direction, and modding design |
+| [docs/viewer.md](docs/viewer.md) | Native 3D model & level viewer CLI flags, diagnostics, and controls |
+| [docs/packfile-cli.md](docs/packfile-cli.md) | Packfile CLI & Rust library guide |
+| [docs/formats/](docs/formats/README.md) | Binary format specifications (`.dat`, `.files`, `.hnk`, textures, models, placements) |
+| [docs/research/](docs/research/README.md) | PC inventory, resource dispatch, and `.fxo` shader disassembly notes |
+| [AGENTS.md](AGENTS.md) | Shared contributor & agent workflow rules |
 
 ## License
 
