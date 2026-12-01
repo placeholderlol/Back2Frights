@@ -6,8 +6,8 @@ use std::{
 use back2frights_packfile::{
     Packfile,
     assets::{
-        CollisionWorld, EntityPlacement, HunkFile, ManifestChain, Model, RegionGraph,
-        SceneLighting, Texture2d, TextureFormat,
+        CollisionWorld, EntityPlacement, HunkFile, LevelLightingDefaults, ManifestChain, Model,
+        RegionGraph, SceneLighting, Texture2d, TextureFormat,
     },
     packfile_name_hash,
 };
@@ -492,8 +492,15 @@ impl SceneData {
             }
         }
 
+        let level_defaults = load_level_lighting_defaults(&mut archive, &scene_name);
         let refs: Vec<&[u8]> = buffers.iter().map(Vec::as_slice).collect();
-        Self::build_level_hunks(&refs, &aliases, scene_name, use_pc_states)
+        Self::build_level_hunks_with_lighting(
+            &refs,
+            &aliases,
+            scene_name,
+            use_pc_states,
+            level_defaults,
+        )
     }
 
     /// Assemble a level scene from raw in-memory `.hnk` buffers and optional `(original, alias)` pairs.
@@ -502,15 +509,16 @@ impl SceneData {
         aliases: &[(String, String)],
         scene_name: String,
     ) -> Result<(Self, LevelLoadStats), ViewerError> {
-        Self::build_level_hunks(hunk_buffers, aliases, scene_name, false)
+        Self::build_level_hunks_with_lighting(hunk_buffers, aliases, scene_name, false, None)
             .map(|(scene, stats, _)| (scene, stats))
     }
 
-    fn build_level_hunks(
+    fn build_level_hunks_with_lighting(
         hunk_buffers: &[&[u8]],
         aliases: &[(String, String)],
         scene_name: String,
         use_pc_states: bool,
+        level_defaults: Option<LevelLightingDefaults>,
     ) -> Result<(Self, LevelLoadStats, SceneRenderData), ViewerError> {
         let mut textures = Vec::new();
         let mut texture_map: HashMap<String, usize> = HashMap::new();
@@ -570,6 +578,14 @@ impl SceneData {
             ..LevelLoadStats::default()
         };
 
+        let mut scene_lighting = SceneLighting {
+            defaults: level_defaults.unwrap_or_default(),
+            directional_zones: Vec::new(),
+            point_lights: Vec::new(),
+            spot_lights: Vec::new(),
+        };
+        let mut has_lighting_sources = level_defaults.is_some();
+
         for hunk in &parsed_hunks {
             for resource in hunk.resources() {
                 let resource = resource?;
@@ -577,6 +593,21 @@ impl SceneData {
                     continue;
                 }
                 let placement = EntityPlacement::parse(&resource)?;
+                if let Ok(parsed_lights) =
+                    SceneLighting::from_placements(&placement, scene_lighting.defaults)
+                    && (!parsed_lights.directional_zones.is_empty()
+                        || !parsed_lights.point_lights.is_empty()
+                        || !parsed_lights.spot_lights.is_empty())
+                {
+                    has_lighting_sources = true;
+                    scene_lighting
+                        .directional_zones
+                        .extend(parsed_lights.directional_zones);
+                    scene_lighting
+                        .point_lights
+                        .extend(parsed_lights.point_lights);
+                    scene_lighting.spot_lights.extend(parsed_lights.spot_lights);
+                }
                 let placement_name = String::from_utf8_lossy(resource.name);
                 let region_index = region_lookup
                     .get(&placement_name.to_ascii_lowercase())
@@ -647,6 +678,7 @@ impl SceneData {
         )?;
         scene.region_graph = region_graph;
         scene.region_names = region_names;
+        scene.scene_lighting = has_lighting_sources.then_some(scene_lighting);
         Ok((scene, stats, materials))
     }
 
@@ -1355,6 +1387,28 @@ fn select_model<'a>(
     } else {
         Err(ViewerError::NoRenderableModel)
     }
+}
+
+fn load_level_lighting_defaults(
+    pack: &mut Packfile<std::fs::File>,
+    level_name: &str,
+) -> Option<LevelLightingDefaults> {
+    let hash = packfile_name_hash(b"pc/hunkfiles/entitytemplate.hnk");
+    let entry = pack.entry_by_hash(hash).ok()?;
+    let bytes = pack.read_entry(entry.index, MAX_HUNK_BYTES).ok()?;
+    let hunk = HunkFile::parse(&bytes).ok()?;
+    for resource in hunk.resources() {
+        let Ok(resource) = resource else {
+            continue;
+        };
+        if resource.class == b"EntityTemplate"
+            && let Ok(Some(defaults)) =
+                LevelLightingDefaults::from_entity_template(&resource, level_name)
+        {
+            return Some(defaults);
+        }
+    }
+    None
 }
 
 #[cfg(test)]

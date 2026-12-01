@@ -596,3 +596,101 @@ fn water_wii_samples_reflection_with_fresnel_alpha_and_animates() {
         "expected water reflection to animate across time"
     );
 }
+
+#[test]
+fn original_sh_dynamic_lights_and_fog_render_on_gpu() {
+    use back2frights_packfile::assets::{
+        DistanceFalloff, FogMode, FogState, LevelLightingDefaults, LightPulseFunc, PointLight,
+        SceneLighting,
+    };
+    use back2frights_viewer::{
+        regions::RegionRenderOptions,
+        renderer::{LightingOptions, render_offscreen_with_lighting_options},
+    };
+
+    let mut fixture = scene(vec![quad(0.0, 0.0, 3.0, 1.0, [1.0, 1.0, 1.0, 1.0], 1.0)]);
+    // Quad sits at z=3 with normal (0, 0, -1), camera at (0, 0, 0) looking +Z (view_z = 3.0).
+    // Fog linear from start=0.0 to end=6.0 -> fog_factor = 0.5 toward pure blue [0, 0, 1].
+    fixture.scene_lighting = Some(SceneLighting {
+        defaults: LevelLightingDefaults {
+            fog: FogState {
+                mode: FogMode::Linear,
+                start: 0.0,
+                end: 6.0,
+                colour_rgba: [0.0, 0.0, 1.0, 1.0],
+            },
+            ambient_rgb: [0.0, 0.0, 0.0],
+            directional_dir_d3d9: [0.0, 0.0, 1.0],
+            directional_rgb: [0.0, 0.0, 0.0],
+        },
+        directional_zones: Vec::new(),
+        point_lights: vec![PointLight {
+            entity_index: 0,
+            aabb_center_d3d9: [0.0, 0.0, 1.0],
+            aabb_half_extents: [20.0, 20.0, 20.0],
+            position_d3d9: [0.0, 0.0, 1.0],
+            colour_rgb: [1.0, 0.0, 0.0],
+            reference_brightness: 0.9,
+            reference_distance: 4.0,
+            distance_func: DistanceFalloff::Medium,
+            pulse_func: LightPulseFunc::None,
+            func_colour_0: [1.0, 0.0, 0.0],
+            func_colour_1: [1.0, 0.0, 0.0],
+            func_frequency: 0.0,
+            lights_level: true,
+            enabled: true,
+        }],
+        spot_lights: Vec::new(),
+    });
+
+    let overrides = settings([(
+        0,
+        MaterialState {
+            mode: MaterialMode::Opaque,
+            lighting: MaterialLighting::default(),
+            ..Default::default()
+        },
+    )]);
+    let cam = Camera::from_options(&fixture, &camera_options(false));
+
+    let (with_fog, _) = render_offscreen_with_lighting_options(
+        &fixture,
+        SIZE,
+        SIZE,
+        &cam,
+        &overrides,
+        DiagnosticMode::Lit,
+        0.0,
+        &RegionRenderOptions::default(),
+        LightingOptions {
+            no_fog: false,
+            studio_light: false,
+        },
+    )
+    .unwrap();
+    let (no_fog, _) = render_offscreen_with_lighting_options(
+        &fixture,
+        SIZE,
+        SIZE,
+        &cam,
+        &overrides,
+        DiagnosticMode::Lit,
+        0.0,
+        &RegionRenderOptions::default(),
+        LightingOptions {
+            no_fog: true,
+            studio_light: false,
+        },
+    )
+    .unwrap();
+
+    let p_fog = pixel(&with_fog, 64, 64);
+    let p_nofog = pixel(&no_fog, 64, 64);
+    // Red point light illuminates the quad without fog; blue channel stays 0 without fog.
+    assert!(p_nofog[0] > 100 && p_nofog[2] == 0, "got {p_nofog:?}");
+    // With linear fog at 50% toward pure blue, blue rises strongly and red drops.
+    assert!(
+        p_fog[2] > 100 && p_fog[0] < p_nofog[0],
+        "expected fog blend: with_fog={p_fog:?}, no_fog={p_nofog:?}"
+    );
+}

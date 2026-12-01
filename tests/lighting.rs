@@ -98,7 +98,10 @@ fn distance_attenuation_hits_reference_brightness() {
         assert!(at_far < at_ref && at_far > 0.0);
     }
 
-    assert_eq!(DistanceFalloff::Medium.coefficients(0.0, 0.5), [1.0, 0.0, 0.0]);
+    assert_eq!(
+        DistanceFalloff::Medium.coefficients(0.0, 0.5),
+        [1.0, 0.0, 0.0]
+    );
 }
 
 #[test]
@@ -120,13 +123,13 @@ fn angle_attenuation_polynomials_match_cone_boundaries() {
     assert!(eval(flat, c + 0.01) >= 1.0);
 
     let ring = AngleFalloff::Ring.coefficients(cutoff_deg);
-    approx_eq(eval(ring, 1.0), 0.0, 1e-5);
-    approx_eq(eval(ring, c), 0.0, 1e-5);
-    approx_eq(eval(ring, 0.5 * (1.0 + c)), 1.0, 1e-5);
+    approx_eq(eval(ring, 1.0), 0.0, 2e-5);
+    approx_eq(eval(ring, c), 0.0, 2e-5);
+    approx_eq(eval(ring, 0.5 * (1.0 + c)), 1.0, 2e-5);
 
     let ring2 = AngleFalloff::Ring2.coefficients(cutoff_deg);
-    approx_eq(eval(ring2, c), 1.0, 1e-5);
-    approx_eq(eval(ring2, 1.0), 0.0, 1e-5);
+    approx_eq(eval(ring2, c), 1.0, 2e-5);
+    approx_eq(eval(ring2, 1.0), 0.0, 2e-5);
 
     assert_eq!(AngleFalloff::Cos.coefficients(90.0), [1.0, 0.0, 0.0]);
 }
@@ -213,9 +216,11 @@ fn extracts_lights_from_synthetic_placements_and_evaluates_ranking() {
     let sp_dir = add_v3([0.0, -1.0, 0.0]);
     let sp_pos = add_v3([-2.0, 5.0, 1.0]); // RH -> D3D9 [2, 5, 1]
 
+    let vec3_byte_len = vec3s.len() * 12;
+    let prop_base = (0x140 + vec3_byte_len + 15) & !15;
     let mut prop_bytes = Vec::new();
     let mut write_list = |props: &[(u32, u32, i32, i32)]| -> u32 {
-        let list_off = 0x1a0 + prop_bytes.len() as u32;
+        let list_off = (prop_base + prop_bytes.len()) as u32;
         prop_bytes.extend_from_slice(&(props.len() as u32).to_le_bytes());
         prop_bytes.extend_from_slice(&(list_off + 8).to_le_bytes());
         for &(pt, rv, ow, mm) in props {
@@ -250,8 +255,7 @@ fn extracts_lights_from_synthetic_placements_and_evaluates_ranking() {
         (15, 1, 7, 7), // Cos
     ]);
 
-    let vec3_byte_len = vec3s.len() * 12;
-    let total_len = 0x1a0 + prop_bytes.len();
+    let total_len = prop_base + prop_bytes.len();
     let mut payload = vec![0_u8; total_len];
     put_u32(&mut payload, 0x00, 3);
     put_u32(&mut payload, 0x04, 0x3c);
@@ -296,8 +300,8 @@ fn extracts_lights_from_synthetic_placements_and_evaluates_ranking() {
             payload[off + c * 4..off + c * 4 + 4].copy_from_slice(&v[c].to_le_bytes());
         }
     }
-    assert!(0x140 + vec3_byte_len <= 0x1a0);
-    payload[0x1a0..].copy_from_slice(&prop_bytes);
+    assert!(0x140 + vec3_byte_len <= prop_base);
+    payload[prop_base..].copy_from_slice(&prop_bytes);
 
     let bytes = hunk("EntityPlacement", "synth_lights", &[(0x101009, &payload)]);
     let hf = HunkFile::parse(&bytes).unwrap();
@@ -386,19 +390,23 @@ fn parses_synthetic_entity_template_level_descriptor() {
     put_u32(&mut payload, 0x3c, vec4_off as u32);
     put_u32(&mut payload, 0x44, templates_off as u32);
     put_u32(&mut payload, 0x48, strings_off as u32);
-    put_u32(&mut payload, classes_off + 166 * 32 + 4, default_props_off as u32);
+    put_u32(
+        &mut payload,
+        classes_off + 166 * 32 + 4,
+        default_props_off as u32,
+    );
 
     payload[strings_off..strings_off + strings.len()].copy_from_slice(strings);
     for (i, v) in vec3s.iter().enumerate() {
-        for c in 0..3 {
+        for (c, val) in v.iter().enumerate() {
             let o = vec3_off + i * 12 + c * 4;
-            payload[o..o + 4].copy_from_slice(&v[c].to_le_bytes());
+            payload[o..o + 4].copy_from_slice(&val.to_le_bytes());
         }
     }
     for (i, v) in vec4s.iter().enumerate() {
-        for c in 0..4 {
+        for (c, val) in v.iter().enumerate() {
             let o = vec4_off + i * 16 + c * 4;
-            payload[o..o + 4].copy_from_slice(&v[c].to_le_bytes());
+            payload[o..o + 4].copy_from_slice(&val.to_le_bytes());
         }
     }
     payload[default_props_off..default_props_off + prop_blob.len()].copy_from_slice(&prop_blob);

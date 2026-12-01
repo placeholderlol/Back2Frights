@@ -7,6 +7,7 @@ use std::{
     time::Instant,
 };
 
+use back2frights_packfile::assets::{EvaluatedLighting, FogState, SceneLighting, ShCoefficients};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 use wgpu::util::DeviceExt;
@@ -44,14 +45,51 @@ const CLEAR_COLOR: wgpu::Color = wgpu::Color {
     a: 1.0,
 };
 
+/// Options controlling original PC lighting and distance fog evaluation.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct LightingOptions {
+    /// Disable distance fog (`g_v4FogParams = 0`).
+    pub no_fog: bool,
+    /// Use preview studio hemisphere + rim lighting instead of original PC SH + 3-light shaders.
+    pub studio_light: bool,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct FrameUniforms {
     view_proj: [[f32; 4]; 4],
     camera_pos: [f32; 4],
+    view_z_row: [f32; 4],
+    fog_params: [f32; 4],
+    fog_colour: [f32; 4],
+    light_ambient: [f32; 4],
+    light_direction: [f32; 4],
+    sh_coeffs: [[f32; 4]; 9],
+    dyn_light_pos: [[f32; 4]; 3],
+    dyn_light_dir: [[f32; 4]; 3],
+    dyn_light_col: [[f32; 4]; 3],
+    dyn_light_dist_atten: [[f32; 4]; 3],
+    dyn_light_ang_atten: [[f32; 4]; 3],
     diagnostic: u32,
     time_sec: f32,
     _padding: [u32; 2],
+}
+
+fn default_pc_evaluated_lighting() -> EvaluatedLighting {
+    // Matches Scooby.exe FUN_004ad930 fallback when param_2 == NULL:
+    // ambient = 0xff1a1a1a, diffuse = 0xffe5e5e5, toward-light dir = [0, 1, 0].
+    let ambient = 0x1a as f32 / 255.0;
+    let diffuse = 0xe5 as f32 / 255.0;
+    let dir = [0.0_f32, 1.0, 0.0];
+    let mut sh = ShCoefficients::zero();
+    sh.add_directional([diffuse, diffuse, diffuse], dir);
+    EvaluatedLighting {
+        ambient_rgb: [ambient, ambient, ambient],
+        directional_toward_light: dir,
+        sh,
+        dynamic_lights: Default::default(),
+        fog: FogState::default(),
+    }
 }
 
 #[repr(C)]
@@ -502,16 +540,92 @@ impl Camera {
         Mat4::perspective_lh(FOV_DEG.to_radians(), aspect, near, far)
     }
 
-    fn uniforms(&self, width: u32, height: u32) -> FrameUniforms {
+    fn uniforms(
+        &self,
+        width: u32,
+        height: u32,
+        diagnostic: DiagnosticMode,
+        time_sec: f32,
+        scene_lighting: Option<&SceneLighting>,
+        lighting_options: LightingOptions,
+    ) -> FrameUniforms {
         let eye = self.eye();
         let view = self.view_matrix();
         let proj = self.proj_matrix(width, height);
         let view_proj = proj * view;
+        let view_z_row = view.row(2).to_array();
+        let safe_time = if time_sec.is_finite() { time_sec } else { 0.0 };
+
+        let eval = scene_lighting
+            .map(|l| l.evaluate_at(eye.to_array(), safe_time))
+            .unwrap_or_else(default_pc_evaluated_lighting);
+
+        let fog_params = if lighting_options.no_fog {
+            [0.0; 4]
+        } else {
+            eval.fog.to_shader_params()
+        };
+        let fog_colour = eval.fog.colour_rgba;
+        let use_original = if lighting_options.studio_light {
+            0.0
+        } else {
+            1.0
+        };
+        let light_ambient = [
+            eval.ambient_rgb[0],
+            eval.ambient_rgb[1],
+            eval.ambient_rgb[2],
+            use_original,
+        ];
+        let light_direction = [
+            eval.directional_toward_light[0],
+            eval.directional_toward_light[1],
+            eval.directional_toward_light[2],
+            0.0,
+        ];
+        let mut sh_coeffs = [[0.0; 4]; 9];
+        for (dst, src) in sh_coeffs.iter_mut().zip(eval.sh.0.iter()) {
+            *dst = [src[0], src[1], src[2], 0.0];
+        }
+        let mut dyn_light_pos = [[0.0; 4]; 3];
+        let mut dyn_light_dir = [[0.0; 4]; 3];
+        let mut dyn_light_col = [[0.0; 4]; 3];
+        let mut dyn_light_dist_atten = [[1.0, 0.0, 0.0, 0.0]; 3];
+        let mut dyn_light_ang_atten = [[1.0, 0.0, 0.0, 0.0]; 3];
+        for (i, slot) in eval.dynamic_lights.iter().enumerate() {
+            dyn_light_pos[i] = [slot.position[0], slot.position[1], slot.position[2], 0.0];
+            dyn_light_dir[i] = [slot.direction[0], slot.direction[1], slot.direction[2], 0.0];
+            dyn_light_col[i] = [slot.colour[0], slot.colour[1], slot.colour[2], 0.0];
+            dyn_light_dist_atten[i] = [
+                slot.dist_attenuation[0],
+                slot.dist_attenuation[1],
+                slot.dist_attenuation[2],
+                0.0,
+            ];
+            dyn_light_ang_atten[i] = [
+                slot.ang_attenuation[0],
+                slot.ang_attenuation[1],
+                slot.ang_attenuation[2],
+                0.0,
+            ];
+        }
+
         FrameUniforms {
             view_proj: view_proj.to_cols_array_2d(),
             camera_pos: [eye.x, eye.y, eye.z, 1.0],
-            diagnostic: DiagnosticMode::Lit as u32,
-            time_sec: 0.0,
+            view_z_row,
+            fog_params,
+            fog_colour,
+            light_ambient,
+            light_direction,
+            sh_coeffs,
+            dyn_light_pos,
+            dyn_light_dir,
+            dyn_light_col,
+            dyn_light_dist_atten,
+            dyn_light_ang_atten,
+            diagnostic: diagnostic as u32,
+            time_sec: safe_time,
             _padding: [0; 2],
         }
     }
@@ -865,13 +979,7 @@ impl GpuRenderer {
             cache: None,
         });
 
-        let initial_uniforms = FrameUniforms {
-            view_proj: Mat4::IDENTITY.to_cols_array_2d(),
-            camera_pos: [0.0, 0.0, 1.0, 1.0],
-            diagnostic: DiagnosticMode::Lit as u32,
-            time_sec: 0.0,
-            _padding: [0; 2],
-        };
+        let initial_uniforms = FrameUniforms::zeroed();
         let frame_uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("frame-uniform-buffer"),
             contents: bytemuck::bytes_of(&initial_uniforms),
@@ -1111,6 +1219,8 @@ impl GpuRenderer {
         time_sec: f32,
         visibility: &RegionVisibility,
         show_triggers: bool,
+        scene_lighting: Option<&SceneLighting>,
+        lighting_options: LightingOptions,
     ) {
         let forward = camera.forward();
         let eye = camera.eye();
@@ -1123,9 +1233,14 @@ impl GpuRenderer {
                 .sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         }
 
-        let mut uniforms = camera.uniforms(width, height);
-        uniforms.diagnostic = diagnostic as u32;
-        uniforms.time_sec = if time_sec.is_finite() { time_sec } else { 0.0 };
+        let uniforms = camera.uniforms(
+            width,
+            height,
+            diagnostic,
+            time_sec,
+            scene_lighting,
+            lighting_options,
+        );
         self.encode_pass(
             encoder,
             color_view,
@@ -1362,6 +1477,32 @@ pub fn render_offscreen_with_region_options(
     time_sec: f32,
     region_options: &RegionRenderOptions,
 ) -> Result<(Vec<u8>, RenderStats), ViewerError> {
+    render_offscreen_with_lighting_options(
+        scene,
+        width,
+        height,
+        camera,
+        materials,
+        diagnostic,
+        time_sec,
+        region_options,
+        LightingOptions::default(),
+    )
+}
+
+/// Render offscreen with regional visibility filtering and explicit lighting/fog options.
+#[allow(clippy::too_many_arguments)]
+pub fn render_offscreen_with_lighting_options(
+    scene: &SceneData,
+    width: u32,
+    height: u32,
+    camera: &Camera,
+    materials: &MaterialSettings,
+    diagnostic: DiagnosticMode,
+    time_sec: f32,
+    region_options: &RegionRenderOptions,
+    lighting_options: LightingOptions,
+) -> Result<(Vec<u8>, RenderStats), ViewerError> {
     if width == 0 || height == 0 {
         return Err(ViewerError::InvalidDimensions { width, height });
     }
@@ -1430,6 +1571,8 @@ pub fn render_offscreen_with_region_options(
         time_sec,
         &visibility,
         region_options.show_triggers,
+        scene.scene_lighting.as_ref(),
+        lighting_options,
     );
     encoder.copy_texture_to_buffer(
         wgpu::TexelCopyTextureInfo {
@@ -1567,6 +1710,7 @@ pub struct WindowOptions {
     pub time_sec: f32,
     pub animation: Option<AnimatedModel>,
     pub regions: RegionRenderOptions,
+    pub lighting: LightingOptions,
 }
 
 /// Open an interactive native window with custom camera and diagnostic settings.
@@ -1785,6 +1929,7 @@ struct ViewerApp<'options> {
     animation: Option<AnimatedModel>,
     region_visibility: RegionVisibility,
     show_triggers: bool,
+    lighting: LightingOptions,
     state: Option<WindowState>,
     fatal_error: Option<ViewerError>,
 }
@@ -1828,6 +1973,7 @@ impl<'options> ViewerApp<'options> {
             animation: options.animation.clone(),
             region_visibility,
             show_triggers: options.regions.show_triggers,
+            lighting: options.lighting,
             state: None,
             fatal_error: None,
         })
@@ -2018,6 +2164,8 @@ impl<'options> ViewerApp<'options> {
             self.elapsed_time,
             &self.region_visibility,
             self.show_triggers,
+            self.scene.scene_lighting.as_ref(),
+            self.lighting,
         );
         state.renderer.queue.submit(Some(encoder.finish()));
         output.present();

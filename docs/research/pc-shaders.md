@@ -43,3 +43,19 @@ Disassembling the `PRES` / `FXLC` preshader chunks embedded in the `.fxo` vertex
   - Vertex shader displaces `world.y += 0.04 * (sin(phase.x) + cos(phase.y))` where `phase = fmod_signed(world.xz, 20.0) * 0.10 * fTime`.
   - Pixel shader derives `layer1_uv = world.xz * 0.02 + fTime * (0.10, -0.015)` and `layer2_uv = world.xz * 0.10 + (sin(fTime), cos(fTime)) * 0.027`, unpacks the tangent-space normal from `overlayTex` (`layer2_uv`), reflects `normalize(world - camera_pos)` around the world-space perturbed normal, and samples `reflectionTex` at `(reflect.x, reflect.z) + layer1_uv` multiplied by vertex color.
   - Final RGB scales the reflection by `fReflectivity` (default `0.4`) and adds `+0.02` to blue (`min(b * fReflectivity + 0.02, 1.0)`); final alpha is `(1.0 - abs(reflect.y)) * 0.2 + 0.6`.
+
+## Verified L2 SH, 3-Dynamic-Light, and View-Z Fog Math
+
+Decompiling `Scooby.exe` (`FUN_004adcf0`, `FUN_004ad930`, `FUN_004b1890`) alongside disassembling `diffuse.fxo` (`vs_2_0 @ 0xb310` and `ps_2_0 @ 0x1e3c`) confirmed the exact lighting and fog equations:
+
+- **L2 Spherical Harmonics (`FUN_004adcf0`, `ev_0d2fbe82...`)**:
+  - Accumulates each directional light `(colour, toward_light)` with basis weights `(4/17, 8/17·x, 8/17·y, 8/17·z, 15/17·xz, 15/17·zy, 15/17·xy, 5/68·(3z²−1), 15/68·(x²−y²))`.
+  - `diffuse.fxo` `vs_2_0 @ 0xb310` evaluates `g_SHCoefficients[0..8]` against world-space normal `N` in the exact same basis order and multiplies by `vertex_color.rgb * diffuseColour.rgb` into `oD0.rgb`.
+  - `FUN_004ad930` (`ev_777140b9...`) supplies the fallback when no lighting environment is active: `g_v3LightAmbient = 0xff1a1a1a`, `g_v3LightDiffuse = 0xffe5e5e5`, `g_v3LightDirection = [0, 1, 0]`.
+- **3 Dynamic Lights (`diffuse.fxo` `vs_2_0 @ 0xb310` & `ps_2_0 @ 0x1e3c`)**:
+  - For each slot `i ∈ 0..3`: `L = normalize(world_pos - pos_i)`, `d = length(world_pos - pos_i)`, `cosθ = dot(dir_i, L)`, `ang = max(dot(ang_i, (1, cosθ, cosθ²)), 0)`, `dist = 1 / dot(dist_i, (1, d, d²))`, `ndotl = max(-dot(N, L), 0)`, summed into `oD1.rgb`.
+  - `ps_2_0 @ 0x1e3c` combines lighting as `(oD0.rgb + g_v3LightAmbient) * diffuseTex.rgb + oD1.rgb` (dynamic lights are added post-albedo).
+- **Distance Fog (`FUN_004b1890`, `ev_6a70c54f...`, & `diffuse.fxo`)**:
+  - `g_v4FogParams = [start, end, (end > start) ? 1/(end - start) : 0, fog_type]`.
+  - `vs_2_0 @ 0xb310` computes view-space Z (`dot(world_pos, g_m44View[2])`) and `fog_factor = clamp((view_z - start) * inv_range, 0, 1)`; `ps_2_0 @ 0x1e3c` blends via `lerp(lit_rgb, g_v4FogColour.rgb, fog_factor)`.
+  - Level defaults are extracted from `EntityStaticLevelDescriptor` (class `166`) inside `pc/hunkfiles/entitytemplate.hnk` (`0xefc695cd`).

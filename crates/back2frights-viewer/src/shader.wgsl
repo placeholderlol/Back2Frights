@@ -1,8 +1,21 @@
 struct FrameUniforms {
     view_proj: mat4x4<f32>,
     camera_pos: vec4<f32>,
+    view_z_row: vec4<f32>,
+    fog_params: vec4<f32>,
+    fog_colour: vec4<f32>,
+    light_ambient: vec4<f32>,
+    light_direction: vec4<f32>,
+    sh_coeffs: array<vec4<f32>, 9>,
+    dyn_light_pos: array<vec4<f32>, 3>,
+    dyn_light_dir: array<vec4<f32>, 3>,
+    dyn_light_col: array<vec4<f32>, 3>,
+    dyn_light_dist_atten: array<vec4<f32>, 3>,
+    dyn_light_ang_atten: array<vec4<f32>, 3>,
     diagnostic: u32,
     time_sec: f32,
+    _pad0: u32,
+    _pad1: u32,
 };
 
 struct MaterialUniforms {
@@ -68,6 +81,7 @@ struct VertexOutput {
     @location(2) uv: vec2<f32>,
     @location(3) color: vec4<f32>,
     @location(4) @interpolate(flat) batch_index: u32,
+    @location(5) fog_factor: f32,
 };
 
 fn fmod_signed(x: vec2<f32>, period: f32) -> vec2<f32> {
@@ -78,6 +92,66 @@ fn quantize_uv(uv: vec2<f32>, step_uv: vec2<f32>) -> vec2<f32> {
     let qx = select(uv.x, floor(uv.x / step_uv.x) * step_uv.x, step_uv.x > 0.0);
     let qy = select(uv.y, floor(uv.y / step_uv.y) * step_uv.y, step_uv.y > 0.0);
     return vec2<f32>(qx, qy);
+}
+
+fn compute_fog_factor(world_pos: vec3<f32>) -> f32 {
+    let fog_type = frame.fog_params.w;
+    let inv_range = frame.fog_params.z;
+    if fog_type < 0.5 || inv_range <= 0.0 {
+        return 0.0;
+    }
+    // Matches diffuse.fxo vs_2_0 @ 0xb310: view_z = dot(world_pos, g_m44View[2])
+    let view_z = dot(vec4<f32>(world_pos, 1.0), frame.view_z_row);
+    if fog_type < 1.5 {
+        return clamp((view_z - frame.fog_params.x) * inv_range, 0.0, 1.0);
+    }
+    let d = max(view_z, 0.0) * inv_range;
+    if fog_type < 2.5 {
+        return clamp(1.0 - exp(-d), 0.0, 1.0);
+    }
+    return clamp(1.0 - exp(-d * d), 0.0, 1.0);
+}
+
+fn evaluate_sh(n: vec3<f32>) -> vec3<f32> {
+    // Matches Scooby.exe FUN_004adcf0 and diffuse.fxo vs_2_0 @ 0xb310 basis order:
+    // (1, x, y, z, xz, zy, xy, 3z^2 - 1, x^2 - y^2)
+    var rgb = frame.sh_coeffs[0].rgb;
+    rgb += frame.sh_coeffs[1].rgb * n.x;
+    rgb += frame.sh_coeffs[2].rgb * n.y;
+    rgb += frame.sh_coeffs[3].rgb * n.z;
+    rgb += frame.sh_coeffs[4].rgb * (n.x * n.z);
+    rgb += frame.sh_coeffs[5].rgb * (n.z * n.y);
+    rgb += frame.sh_coeffs[6].rgb * (n.x * n.y);
+    rgb += frame.sh_coeffs[7].rgb * (3.0 * n.z * n.z - 1.0);
+    rgb += frame.sh_coeffs[8].rgb * (n.x * n.x - n.y * n.y);
+    return max(rgb, vec3<f32>(0.0));
+}
+
+fn evaluate_dynamic_lights(world_pos: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+    // Matches diffuse.fxo vs_2_0 @ 0xb310 3-light accumulation
+    var total = vec3<f32>(0.0);
+    for (var i = 0u; i < 3u; i = i + 1u) {
+        let col = frame.dyn_light_col[i].rgb;
+        if col.r == 0.0 && col.g == 0.0 && col.b == 0.0 {
+            continue;
+        }
+        let delta = world_pos - frame.dyn_light_pos[i].xyz;
+        let dist_sq = dot(delta, delta);
+        if dist_sq <= 1e-12 {
+            continue;
+        }
+        let dist = sqrt(dist_sq);
+        let l_from_light = delta / dist;
+        let cos_theta = dot(frame.dyn_light_dir[i].xyz, l_from_light);
+        let ang_c = frame.dyn_light_ang_atten[i].xyz;
+        let ang_atten = max(ang_c.x + ang_c.y * cos_theta + ang_c.z * cos_theta * cos_theta, 0.0);
+        let dist_c = frame.dyn_light_dist_atten[i].xyz;
+        let denom = dist_c.x + dist_c.y * dist + dist_c.z * dist_sq;
+        let dist_atten = select(0.0, 1.0 / denom, denom > 1e-6);
+        let ndotl = max(-dot(n, l_from_light), 0.0);
+        total += col * (ang_atten * dist_atten * ndotl);
+    }
+    return total;
 }
 
 @vertex
@@ -110,6 +184,7 @@ fn vs_main(in: VertexInput) -> VertexOutput {
     out.uv = uv;
     out.color = in.color;
     out.batch_index = in.batch_index;
+    out.fog_factor = select(compute_fog_factor(world_pos), 0.0, material.shader_kind == SHADER_SKY);
     return out;
 }
 
@@ -194,11 +269,14 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             return diagnostic_overlay(in, perturbed_n, layer1_uv, output_alpha);
         }
 
-        let water_rgb = vec3<f32>(
+        var water_rgb = vec3<f32>(
             refl_tex.r * material.reflectivity,
             refl_tex.g * material.reflectivity,
             min(refl_tex.b * material.reflectivity + 0.02, 1.0),
         );
+        if frame.diagnostic == VIEW_LIT {
+            water_rgb = mix(water_rgb, frame.fog_colour.rgb, in.fog_factor);
+        }
         return vec4<f32>(water_rgb, output_alpha);
     }
 
@@ -210,36 +288,60 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 
     let output_alpha = select(1.0, authored_alpha, material.mode >= MATERIAL_BLEND);
     let albedo = tex.rgb * material.diffuse_color.rgb * in.color.rgb;
-    if frame.diagnostic == VIEW_UNLIT || (frame.diagnostic == VIEW_LIT && material.lighting != 0u) {
+    if frame.diagnostic == VIEW_UNLIT {
         return vec4<f32>(albedo, output_alpha);
     }
     if frame.diagnostic >= VIEW_NORMALS {
         return diagnostic_overlay(in, n, in.uv, output_alpha);
     }
+    if material.lighting != 0u {
+        // Static unlit geometry (draw.flags & 0x0400 == 0) still receives original distance fog.
+        let fogged = mix(albedo, frame.fog_colour.rgb, in.fog_factor);
+        return vec4<f32>(fogged, output_alpha);
+    }
 
     let v = normalize(frame.camera_pos.xyz - in.world_pos);
-    let key_dir = normalize(vec3<f32>(0.45, 0.80, 0.55));
-    let fill_dir = normalize(vec3<f32>(-0.60, 0.25, -0.50));
-    let ndotl_key = max(dot(n, key_dir), 0.0);
-    let ndotl_fill = max(dot(n, fill_dir), 0.0);
+    var lit: vec3<f32>;
+    if frame.light_ambient.w > 0.5 {
+        // Original PC diffuse.fxo ps_2_0 @ 0x1e3c:
+        // r1 = (SH(N) * vtx_color * diffuseColour) + g_v3LightAmbient
+        // r0 = r1 * tex.rgb + sum_3_dynamic_lights
+        let sh_rgb = evaluate_sh(n);
+        let dyn_rgb = evaluate_dynamic_lights(in.world_pos, n);
+        let base_light = sh_rgb * in.color.rgb * material.diffuse_color.rgb + frame.light_ambient.rgb;
+        lit = base_light * tex.rgb + dyn_rgb;
+        if material.shader_kind == SHADER_SPECULAR {
+            let half_vec = normalize(frame.light_direction.xyz + v);
+            let spec = pow(max(dot(half_vec, n), 0.0), max(material.specular_params.w, 1e-4));
+            lit += gloss.rgb * material.specular_params.rgb * spec;
+        }
+    } else {
+        // Preview studio lighting (--studio-light)
+        let key_dir = normalize(vec3<f32>(0.45, 0.80, 0.55));
+        let fill_dir = normalize(vec3<f32>(-0.60, 0.25, -0.50));
+        let ndotl_key = max(dot(n, key_dir), 0.0);
+        let ndotl_fill = max(dot(n, fill_dir), 0.0);
 
-    let sky_ambient = vec3<f32>(0.42, 0.45, 0.52);
-    let ground_ambient = vec3<f32>(0.22, 0.20, 0.24);
-    let hemi = mix(ground_ambient, sky_ambient, n.y * 0.5 + 0.5);
+        let sky_ambient = vec3<f32>(0.42, 0.45, 0.52);
+        let ground_ambient = vec3<f32>(0.22, 0.20, 0.24);
+        let hemi = mix(ground_ambient, sky_ambient, n.y * 0.5 + 0.5);
 
-    let key_light = vec3<f32>(0.85, 0.82, 0.78) * ndotl_key;
-    let fill_light = vec3<f32>(0.22, 0.26, 0.34) * ndotl_fill;
+        let key_light = vec3<f32>(0.85, 0.82, 0.78) * ndotl_key;
+        let fill_light = vec3<f32>(0.22, 0.26, 0.34) * ndotl_fill;
 
-    let rim_factor = pow(1.0 - max(dot(n, v), 0.0), 3.0);
-    let albedo_max = max(albedo.r, max(albedo.g, albedo.b));
-    let rim_light = vec3<f32>(0.75, 0.85, 1.0) * (rim_factor * 0.22 * clamp(albedo_max * 2.0, 0.0, 1.0));
+        let rim_factor = pow(1.0 - max(dot(n, v), 0.0), 3.0);
+        let albedo_max = max(albedo.r, max(albedo.g, albedo.b));
+        let rim_light = vec3<f32>(0.75, 0.85, 1.0) * (rim_factor * 0.22 * clamp(albedo_max * 2.0, 0.0, 1.0));
 
-    var lit = albedo * (hemi + key_light + fill_light) + rim_light;
-    if material.shader_kind == SHADER_SPECULAR {
-        let half_vec = normalize(key_dir + v);
-        let spec = pow(max(dot(half_vec, n), 0.0), max(material.specular_params.w, 1e-4));
-        lit += gloss.rgb * material.specular_params.rgb * spec;
+        lit = albedo * (hemi + key_light + fill_light) + rim_light;
+        if material.shader_kind == SHADER_SPECULAR {
+            let half_vec = normalize(key_dir + v);
+            let spec = pow(max(dot(half_vec, n), 0.0), max(material.specular_params.w, 1e-4));
+            lit += gloss.rgb * material.specular_params.rgb * spec;
+        }
     }
+
+    lit = mix(lit, frame.fog_colour.rgb, in.fog_factor);
     return vec4<f32>(lit, output_alpha);
 }
 

@@ -8,8 +8,9 @@ use back2frights_viewer::{
     material::DiagnosticMode,
     regions::{RegionRenderOptions, RegionVisibility},
     renderer::{
-        Camera, OrbitOptions, SceneCounts, WindowOptions, print_center_inspection_with_regions,
-        render_offscreen_with_region_options, run_window_with_render_options,
+        Camera, LightingOptions, OrbitOptions, SceneCounts, WindowOptions,
+        print_center_inspection_with_regions, render_offscreen_with_lighting_options,
+        run_window_with_render_options,
     },
     scene::SceneRenderData,
     write_png,
@@ -191,6 +192,14 @@ struct Cli {
     /// Show measured FPS and render statistics, or report stats for an offscreen render
     #[arg(long)]
     diagnostics: bool,
+
+    /// Disable original PC distance fog
+    #[arg(long)]
+    no_fog: bool,
+
+    /// Use preview studio hemisphere + rim lighting instead of original PC SH + dynamic lights
+    #[arg(long)]
+    studio_light: bool,
 
     /// Use the previous uniform material state and batching for visual comparison
     #[arg(long)]
@@ -455,9 +464,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
+    let lighting_options = LightingOptions {
+        no_fog: cli.no_fog,
+        studio_light: cli.studio_light,
+    };
+
     if let Some(screenshot_path) = cli.screenshot {
         let started = cli.diagnostics.then(Instant::now);
-        let (rgba, stats) = render_offscreen_with_region_options(
+        let (rgba, stats) = render_offscreen_with_lighting_options(
             &scene,
             cli.width,
             cli.height,
@@ -466,6 +480,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             diagnostic_mode,
             cli.time,
             &region_options,
+            lighting_options,
         )?;
         if let Some(started) = started {
             let SceneCounts {
@@ -533,6 +548,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 time_sec: cli.time,
                 animation,
                 regions: region_options,
+                lighting: lighting_options,
             },
         )?;
     }

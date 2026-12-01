@@ -556,10 +556,8 @@ impl SceneLighting {
     /// Evaluate directional SH, ambient, up to 3 active dynamic lights, and fog at `pos_d3d9`.
     pub fn evaluate_at(&self, pos_d3d9: [f32; 3], time_sec: f32) -> EvaluatedLighting {
         let (ambient_rgb, dir_d3d9, dir_rgb) = self.evaluate_directional(pos_d3d9);
-        let toward_light = normalize_or_default(
-            [-dir_d3d9[0], -dir_d3d9[1], -dir_d3d9[2]],
-            [0.0, 1.0, 0.0],
-        );
+        let toward_light =
+            normalize_or_default([-dir_d3d9[0], -dir_d3d9[1], -dir_d3d9[2]], [0.0, 1.0, 0.0]);
 
         let mut sh = ShCoefficients::zero();
         sh.add_directional(dir_rgb, toward_light);
@@ -580,7 +578,8 @@ impl SceneLighting {
             .directional_zones
             .iter()
             .filter(|zone| {
-                zone.enabled && aabb_contains(pos_d3d9, zone.aabb_center_d3d9, zone.aabb_half_extents)
+                zone.enabled
+                    && aabb_contains(pos_d3d9, zone.aabb_center_d3d9, zone.aabb_half_extents)
             })
             .map(|zone| (dist_sq(pos_d3d9, zone.aabb_center_d3d9), zone))
             .collect();
@@ -751,7 +750,8 @@ fn extract_directional_zone(
             }
             1 => {
                 if let Some(v) = expect_opt_vec3(entity_index, &prop.value)? {
-                    zone.direction_d3d9 = normalize_or_default([-v[0], v[1], v[2]], [0.0, -1.0, 0.0]);
+                    zone.direction_d3d9 =
+                        normalize_or_default([-v[0], v[1], v[2]], [0.0, -1.0, 0.0]);
                 }
             }
             2 => {
@@ -819,7 +819,10 @@ fn extract_point_light(
             5 => light.enabled = expect_bool(entity_index, &prop.value)?,
             6 => light.reference_brightness = expect_f32(entity_index, &prop.value)?,
             7 => light.reference_distance = expect_f32(entity_index, &prop.value)?,
-            8 => light.distance_func = DistanceFalloff::from_raw(expect_enum(entity_index, &prop.value)?),
+            8 => {
+                light.distance_func =
+                    DistanceFalloff::from_raw(expect_enum(entity_index, &prop.value)?)
+            }
             11 => {
                 if let Some(v) = expect_opt_vec3(entity_index, &prop.value)? {
                     light.func_colour_0 = v;
@@ -830,7 +833,9 @@ fn extract_point_light(
                     light.func_colour_1 = v;
                 }
             }
-            13 => light.pulse_func = LightPulseFunc::from_raw(expect_enum(entity_index, &prop.value)?),
+            13 => {
+                light.pulse_func = LightPulseFunc::from_raw(expect_enum(entity_index, &prop.value)?)
+            }
             14 => light.func_frequency = expect_f32(entity_index, &prop.value)?,
             _ => {}
         }
@@ -877,7 +882,8 @@ fn extract_spot_light(
             }
             2 => {
                 if let Some(v) = expect_opt_vec3(entity_index, &prop.value)? {
-                    spot.direction_d3d9 = normalize_or_default([-v[0], v[1], v[2]], [0.0, -1.0, 0.0]);
+                    spot.direction_d3d9 =
+                        normalize_or_default([-v[0], v[1], v[2]], [0.0, -1.0, 0.0]);
                 }
             }
             3 => {
@@ -891,7 +897,10 @@ fn extract_spot_light(
             7 => spot.angle_func = AngleFalloff::from_raw(expect_enum(entity_index, &prop.value)?),
             8 => spot.reference_brightness = expect_f32(entity_index, &prop.value)?,
             9 => spot.reference_distance = expect_f32(entity_index, &prop.value)?,
-            10 => spot.distance_func = DistanceFalloff::from_raw(expect_enum(entity_index, &prop.value)?),
+            10 => {
+                spot.distance_func =
+                    DistanceFalloff::from_raw(expect_enum(entity_index, &prop.value)?)
+            }
             _ => {}
         }
     }
