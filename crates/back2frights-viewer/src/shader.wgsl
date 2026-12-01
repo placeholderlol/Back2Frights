@@ -373,19 +373,23 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let v = normalize(frame.camera_pos.xyz - in.world_pos);
     var lit: vec3<f32>;
     if frame.light_ambient.w > 0.5 {
-        // Original PC diffuse.fxo ps_2_0 @ 0x1e3c:
-        // r1 = (SH(N) * vtx_color * diffuseColour) + g_v3LightAmbient
-        // r0 = r1 * tex.rgb + sum_dynamic_lights
+        // Original PC diffuse.fxo ps_2_0 @ 0x1e3c & diffuse_rim.fxo:
+        // Scooby.exe runs D3D9 shading in gamma/sRGB space (no SRGBTEXTURE or SRGBWRITEENABLE).
+        // Our wgpu textures and render targets are sRGB-format, so evaluate the exact D3D9
+        // equation in gamma space and convert the result back to linear for the sRGB target.
         let dir_zone = evaluate_directional_zone(in.world_pos);
         let sh_rgb = evaluate_sh_directional(dir_zone.colour, dir_zone.toward_light, n);
         let dyn_rgb = evaluate_dynamic_lights(in.world_pos, n, material.lighting == 2u);
+        let tex_gamma = pow(max(tex.rgb, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2));
         let base_light = sh_rgb * in.color.rgb * material.diffuse_color.rgb + dir_zone.ambient;
-        lit = base_light * tex.rgb + dyn_rgb;
+        var lit_gamma = base_light * tex_gamma + dyn_rgb;
         if material.shader_kind == SHADER_SPECULAR {
+            let gloss_gamma = pow(max(gloss.rgb, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2));
             let half_vec = normalize(dir_zone.toward_light + v);
             let spec = pow(max(dot(half_vec, n), 0.0), max(material.specular_params.w, 1e-4));
-            lit += gloss.rgb * material.specular_params.rgb * spec;
+            lit_gamma += gloss_gamma * material.specular_params.rgb * spec;
         }
+        lit = pow(max(lit_gamma, vec3<f32>(0.0)), vec3<f32>(2.2));
     } else {
         // Preview studio lighting (--studio-light)
         let key_dir = normalize(vec3<f32>(0.45, 0.80, 0.55));
