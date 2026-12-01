@@ -6,12 +6,19 @@ struct FrameUniforms {
     fog_colour: vec4<f32>,
     light_ambient: vec4<f32>,
     light_direction: vec4<f32>,
-    sh_coeffs: array<vec4<f32>, 9>,
-    dyn_light_pos: array<vec4<f32>, 3>,
-    dyn_light_dir: array<vec4<f32>, 3>,
-    dyn_light_col: array<vec4<f32>, 3>,
-    dyn_light_dist_atten: array<vec4<f32>, 3>,
-    dyn_light_ang_atten: array<vec4<f32>, 3>,
+    light_diffuse: vec4<f32>,
+    dir_zone_aabb_center: array<vec4<f32>, 4>,
+    dir_zone_aabb_extent: array<vec4<f32>, 4>,
+    dir_zone_ambient: array<vec4<f32>, 4>,
+    dir_zone_dir: array<vec4<f32>, 4>,
+    dir_zone_col: array<vec4<f32>, 4>,
+    dyn_light_pos: array<vec4<f32>, 8>,
+    dyn_light_dir: array<vec4<f32>, 8>,
+    dyn_light_col: array<vec4<f32>, 8>,
+    dyn_light_dist_atten: array<vec4<f32>, 8>,
+    dyn_light_ang_atten: array<vec4<f32>, 8>,
+    dyn_light_aabb_center: array<vec4<f32>, 8>,
+    dyn_light_aabb_extent: array<vec4<f32>, 8>,
     diagnostic: u32,
     time_sec: f32,
     fade_alpha: f32,
@@ -113,27 +120,83 @@ fn compute_fog_factor(world_pos: vec3<f32>) -> f32 {
     return clamp(1.0 - exp(-d * d), 0.0, 1.0);
 }
 
-fn evaluate_sh(n: vec3<f32>) -> vec3<f32> {
-    // Matches Scooby.exe FUN_004adcf0 and diffuse.fxo vs_2_0 @ 0xb310 basis order:
-    // (1, x, y, z, xz, zy, xy, 3z^2 - 1, x^2 - y^2)
-    var rgb = frame.sh_coeffs[0].rgb;
-    rgb += frame.sh_coeffs[1].rgb * n.x;
-    rgb += frame.sh_coeffs[2].rgb * n.y;
-    rgb += frame.sh_coeffs[3].rgb * n.z;
-    rgb += frame.sh_coeffs[4].rgb * (n.x * n.z);
-    rgb += frame.sh_coeffs[5].rgb * (n.z * n.y);
-    rgb += frame.sh_coeffs[6].rgb * (n.x * n.y);
-    rgb += frame.sh_coeffs[7].rgb * (3.0 * n.z * n.z - 1.0);
-    rgb += frame.sh_coeffs[8].rgb * (n.x * n.x - n.y * n.y);
-    return max(rgb, vec3<f32>(0.0));
+struct DirectionalSample {
+    ambient: vec3<f32>,
+    toward_light: vec3<f32>,
+    colour: vec3<f32>,
+};
+
+fn evaluate_directional_zone(world_pos: vec3<f32>) -> DirectionalSample {
+    var best0 = -1;
+    var best1 = -1;
+    var d0 = 1e30;
+    var d1 = 1e30;
+    for (var i = 0; i < 4; i = i + 1) {
+        if frame.dir_zone_aabb_center[i].w < 0.5 {
+            continue;
+        }
+        let delta = world_pos - frame.dir_zone_aabb_center[i].xyz;
+        if all(abs(delta) <= frame.dir_zone_aabb_extent[i].xyz) {
+            let d = dot(delta, delta);
+            if d < d0 {
+                d1 = d0;
+                best1 = best0;
+                d0 = d;
+                best0 = i;
+            } else if d < d1 {
+                d1 = d;
+                best1 = i;
+            }
+        }
+    }
+    if best0 < 0 {
+        return DirectionalSample(
+            frame.light_ambient.rgb,
+            frame.light_direction.xyz,
+            frame.light_diffuse.rgb,
+        );
+    }
+    if best1 < 0 {
+        return DirectionalSample(
+            frame.dir_zone_ambient[best0].rgb,
+            frame.dir_zone_dir[best0].xyz,
+            frame.dir_zone_col[best0].rgb,
+        );
+    }
+    // Matches Scooby.exe 0x4b6a30: 50/50 colour blend and 90/10 direction blend.
+    let blended_dir = normalize(frame.dir_zone_dir[best0].xyz * 0.9 + frame.dir_zone_dir[best1].xyz * 0.1);
+    return DirectionalSample(
+        mix(frame.dir_zone_ambient[best0].rgb, frame.dir_zone_ambient[best1].rgb, 0.5),
+        blended_dir,
+        mix(frame.dir_zone_col[best0].rgb, frame.dir_zone_col[best1].rgb, 0.5),
+    );
 }
 
-fn evaluate_dynamic_lights(world_pos: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
-    // Matches diffuse.fxo vs_2_0 @ 0xb310 3-light accumulation
+fn evaluate_sh_directional(col: vec3<f32>, l: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+    // Exact L2 SH irradiance matching Scooby.exe FUN_004adcf0 and diffuse.fxo vs_2_0 @ 0xb310.
+    let s = (4.0 / 17.0)
+        + (8.0 / 17.0) * dot(l, n)
+        + (15.0 / 17.0) * (l.x * l.z * n.x * n.z + l.z * l.y * n.z * n.y + l.x * l.y * n.x * n.y)
+        + (5.0 / 68.0) * (3.0 * l.z * l.z - 1.0) * (3.0 * n.z * n.z - 1.0)
+        + (15.0 / 68.0) * (l.x * l.x - l.y * l.y) * (n.x * n.x - n.y * n.y);
+    return col * max(s, 0.0);
+}
+
+fn evaluate_dynamic_lights(world_pos: vec3<f32>, n: vec3<f32>, is_level_geometry: bool) -> vec3<f32> {
+    // Matches diffuse.fxo vs_2_0 @ 0xb310 dynamic light accumulation, gated per-fragment
+    // by each light's authored AABB and m_bLightsLevel flag so camera motion never pops
+    // lights on/off globally and entity-only lights never paint static terrain.
     var total = vec3<f32>(0.0);
-    for (var i = 0u; i < 3u; i = i + 1u) {
+    for (var i = 0u; i < 8u; i = i + 1u) {
         let col = frame.dyn_light_col[i].rgb;
         if col.r == 0.0 && col.g == 0.0 && col.b == 0.0 {
+            continue;
+        }
+        if is_level_geometry && frame.dyn_light_col[i].w < 0.5 {
+            continue;
+        }
+        if frame.dyn_light_aabb_center[i].w > 0.5
+            && !all(abs(world_pos - frame.dyn_light_aabb_center[i].xyz) <= frame.dyn_light_aabb_extent[i].xyz) {
             continue;
         }
         let delta = world_pos - frame.dyn_light_pos[i].xyz;
@@ -300,7 +363,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     if frame.diagnostic >= VIEW_NORMALS {
         return diagnostic_overlay(in, n, in.uv, output_alpha);
     }
-    if material.lighting != 0u {
+    if material.lighting == 1u {
         // Static unlit geometry (draw.flags & 0x0400 == 0) still receives original distance fog.
         let fogged = mix(albedo, frame.fog_colour.rgb, in.fog_factor);
         let faded = fogged * (1.0 - clamp(frame.fade_alpha, 0.0, 1.0));
@@ -312,13 +375,14 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     if frame.light_ambient.w > 0.5 {
         // Original PC diffuse.fxo ps_2_0 @ 0x1e3c:
         // r1 = (SH(N) * vtx_color * diffuseColour) + g_v3LightAmbient
-        // r0 = r1 * tex.rgb + sum_3_dynamic_lights
-        let sh_rgb = evaluate_sh(n);
-        let dyn_rgb = evaluate_dynamic_lights(in.world_pos, n);
-        let base_light = sh_rgb * in.color.rgb * material.diffuse_color.rgb + frame.light_ambient.rgb;
+        // r0 = r1 * tex.rgb + sum_dynamic_lights
+        let dir_zone = evaluate_directional_zone(in.world_pos);
+        let sh_rgb = evaluate_sh_directional(dir_zone.colour, dir_zone.toward_light, n);
+        let dyn_rgb = evaluate_dynamic_lights(in.world_pos, n, material.lighting == 2u);
+        let base_light = sh_rgb * in.color.rgb * material.diffuse_color.rgb + dir_zone.ambient;
         lit = base_light * tex.rgb + dyn_rgb;
         if material.shader_kind == SHADER_SPECULAR {
-            let half_vec = normalize(frame.light_direction.xyz + v);
+            let half_vec = normalize(dir_zone.toward_light + v);
             let spec = pow(max(dot(half_vec, n), 0.0), max(material.specular_params.w, 1e-4));
             lit += gloss.rgb * material.specular_params.rgb * spec;
         }

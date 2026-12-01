@@ -8,8 +8,7 @@ use std::{
 };
 
 use back2frights_packfile::assets::{
-    CollisionQuery, CollisionWorld, CutsceneCameraPose, EvaluatedLighting, FogState, SceneLighting,
-    ShCoefficients,
+    CollisionQuery, CollisionWorld, CutsceneCameraPose, FogState, SceneLighting,
 };
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
@@ -63,6 +62,9 @@ pub struct LightingOptions {
     pub no_cull: bool,
 }
 
+const MAX_GPU_DIR_ZONES: usize = 4;
+const MAX_GPU_DYN_LIGHTS: usize = 8;
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct FrameUniforms {
@@ -73,33 +75,36 @@ struct FrameUniforms {
     fog_colour: [f32; 4],
     light_ambient: [f32; 4],
     light_direction: [f32; 4],
-    sh_coeffs: [[f32; 4]; 9],
-    dyn_light_pos: [[f32; 4]; 3],
-    dyn_light_dir: [[f32; 4]; 3],
-    dyn_light_col: [[f32; 4]; 3],
-    dyn_light_dist_atten: [[f32; 4]; 3],
-    dyn_light_ang_atten: [[f32; 4]; 3],
+    light_diffuse: [f32; 4],
+    dir_zone_aabb_center: [[f32; 4]; MAX_GPU_DIR_ZONES],
+    dir_zone_aabb_extent: [[f32; 4]; MAX_GPU_DIR_ZONES],
+    dir_zone_ambient: [[f32; 4]; MAX_GPU_DIR_ZONES],
+    dir_zone_dir: [[f32; 4]; MAX_GPU_DIR_ZONES],
+    dir_zone_col: [[f32; 4]; MAX_GPU_DIR_ZONES],
+    dyn_light_pos: [[f32; 4]; MAX_GPU_DYN_LIGHTS],
+    dyn_light_dir: [[f32; 4]; MAX_GPU_DYN_LIGHTS],
+    dyn_light_col: [[f32; 4]; MAX_GPU_DYN_LIGHTS],
+    dyn_light_dist_atten: [[f32; 4]; MAX_GPU_DYN_LIGHTS],
+    dyn_light_ang_atten: [[f32; 4]; MAX_GPU_DYN_LIGHTS],
+    dyn_light_aabb_center: [[f32; 4]; MAX_GPU_DYN_LIGHTS],
+    dyn_light_aabb_extent: [[f32; 4]; MAX_GPU_DYN_LIGHTS],
     diagnostic: u32,
     time_sec: f32,
     fade_alpha: f32,
     _padding: u32,
 }
 
-fn default_pc_evaluated_lighting() -> EvaluatedLighting {
+fn default_pc_lighting_defaults() -> ([f32; 3], [f32; 3], [f32; 3], FogState) {
     // Matches Scooby.exe FUN_004ad930 fallback when param_2 == NULL:
     // ambient = 0xff1a1a1a, diffuse = 0xffe5e5e5, toward-light dir = [0, 1, 0].
     let ambient = 0x1a as f32 / 255.0;
     let diffuse = 0xe5 as f32 / 255.0;
-    let dir = [0.0_f32, 1.0, 0.0];
-    let mut sh = ShCoefficients::zero();
-    sh.add_directional([diffuse, diffuse, diffuse], dir);
-    EvaluatedLighting {
-        ambient_rgb: [ambient, ambient, ambient],
-        directional_toward_light: dir,
-        sh,
-        dynamic_lights: Default::default(),
-        fog: FogState::default(),
-    }
+    (
+        [ambient, ambient, ambient],
+        [0.0, 1.0, 0.0],
+        [diffuse, diffuse, diffuse],
+        FogState::default(),
+    )
 }
 
 #[repr(C)]
@@ -798,58 +803,130 @@ impl Camera {
         let view_z_row = view.row(2).to_array();
         let safe_time = if time_sec.is_finite() { time_sec } else { 0.0 };
 
-        let eval = scene_lighting
-            .map(|l| l.evaluate_at(eye.to_array(), safe_time))
-            .unwrap_or_else(default_pc_evaluated_lighting);
+        let (default_ambient, default_toward, default_diffuse, fog) =
+            if let Some(l) = scene_lighting {
+                let d = l.defaults.directional_dir_d3d9;
+                let toward = Vec3::new(-d[0], -d[1], -d[2]).normalize_or(Vec3::Y);
+                (
+                    l.defaults.ambient_rgb,
+                    toward.to_array(),
+                    l.defaults.directional_rgb,
+                    l.defaults.fog,
+                )
+            } else {
+                default_pc_lighting_defaults()
+            };
 
         let fog_params = if lighting_options.no_fog {
             [0.0; 4]
         } else {
-            eval.fog.to_shader_params()
+            fog.to_shader_params()
         };
-        let fog_colour = eval.fog.colour_rgba;
+        let fog_colour = fog.colour_rgba;
         let use_original = if lighting_options.studio_light {
             0.0
         } else {
             1.0
         };
         let light_ambient = [
-            eval.ambient_rgb[0],
-            eval.ambient_rgb[1],
-            eval.ambient_rgb[2],
+            default_ambient[0],
+            default_ambient[1],
+            default_ambient[2],
             use_original,
         ];
-        let light_direction = [
-            eval.directional_toward_light[0],
-            eval.directional_toward_light[1],
-            eval.directional_toward_light[2],
+        let light_direction = [default_toward[0], default_toward[1], default_toward[2], 0.0];
+        let light_diffuse = [
+            default_diffuse[0],
+            default_diffuse[1],
+            default_diffuse[2],
             0.0,
         ];
-        let mut sh_coeffs = [[0.0; 4]; 9];
-        for (dst, src) in sh_coeffs.iter_mut().zip(eval.sh.0.iter()) {
-            *dst = [src[0], src[1], src[2], 0.0];
+
+        // Reference point for selecting the closest zones/lights (actual containment is
+        // evaluated per-fragment at world_pos in shader.wgsl so camera motion never flickers).
+        let focus_pos = (eye + self.forward() * 5.0).to_array();
+        let mut dir_zone_aabb_center = [[0.0; 4]; MAX_GPU_DIR_ZONES];
+        let mut dir_zone_aabb_extent = [[0.0; 4]; MAX_GPU_DIR_ZONES];
+        let mut dir_zone_ambient = [[0.0; 4]; MAX_GPU_DIR_ZONES];
+        let mut dir_zone_dir = [[0.0; 4]; MAX_GPU_DIR_ZONES];
+        let mut dir_zone_col = [[0.0; 4]; MAX_GPU_DIR_ZONES];
+        if let Some(l) = scene_lighting {
+            for (i, z) in l
+                .collect_directional_zones(focus_pos, MAX_GPU_DIR_ZONES)
+                .into_iter()
+                .enumerate()
+            {
+                let d = z.direction_d3d9;
+                let toward = Vec3::new(-d[0], -d[1], -d[2]).normalize_or(Vec3::Y);
+                dir_zone_aabb_center[i] = [
+                    z.aabb_center_d3d9[0],
+                    z.aabb_center_d3d9[1],
+                    z.aabb_center_d3d9[2],
+                    1.0,
+                ];
+                dir_zone_aabb_extent[i] = [
+                    z.aabb_half_extents[0],
+                    z.aabb_half_extents[1],
+                    z.aabb_half_extents[2],
+                    0.0,
+                ];
+                dir_zone_ambient[i] = [z.ambient_rgb[0], z.ambient_rgb[1], z.ambient_rgb[2], 0.0];
+                dir_zone_dir[i] = [toward.x, toward.y, toward.z, 0.0];
+                dir_zone_col[i] = [
+                    z.directional_rgb[0],
+                    z.directional_rgb[1],
+                    z.directional_rgb[2],
+                    0.0,
+                ];
+            }
         }
-        let mut dyn_light_pos = [[0.0; 4]; 3];
-        let mut dyn_light_dir = [[0.0; 4]; 3];
-        let mut dyn_light_col = [[0.0; 4]; 3];
-        let mut dyn_light_dist_atten = [[1.0, 0.0, 0.0, 0.0]; 3];
-        let mut dyn_light_ang_atten = [[1.0, 0.0, 0.0, 0.0]; 3];
-        for (i, slot) in eval.dynamic_lights.iter().enumerate() {
-            dyn_light_pos[i] = [slot.position[0], slot.position[1], slot.position[2], 0.0];
-            dyn_light_dir[i] = [slot.direction[0], slot.direction[1], slot.direction[2], 0.0];
-            dyn_light_col[i] = [slot.colour[0], slot.colour[1], slot.colour[2], 0.0];
-            dyn_light_dist_atten[i] = [
-                slot.dist_attenuation[0],
-                slot.dist_attenuation[1],
-                slot.dist_attenuation[2],
-                0.0,
-            ];
-            dyn_light_ang_atten[i] = [
-                slot.ang_attenuation[0],
-                slot.ang_attenuation[1],
-                slot.ang_attenuation[2],
-                0.0,
-            ];
+
+        let mut dyn_light_pos = [[0.0; 4]; MAX_GPU_DYN_LIGHTS];
+        let mut dyn_light_dir = [[0.0; 4]; MAX_GPU_DYN_LIGHTS];
+        let mut dyn_light_col = [[0.0; 4]; MAX_GPU_DYN_LIGHTS];
+        let mut dyn_light_dist_atten = [[1.0, 0.0, 0.0, 0.0]; MAX_GPU_DYN_LIGHTS];
+        let mut dyn_light_ang_atten = [[1.0, 0.0, 0.0, 0.0]; MAX_GPU_DYN_LIGHTS];
+        let mut dyn_light_aabb_center = [[0.0; 4]; MAX_GPU_DYN_LIGHTS];
+        let mut dyn_light_aabb_extent = [[0.0; 4]; MAX_GPU_DYN_LIGHTS];
+        if let Some(l) = scene_lighting {
+            for (i, slot) in l
+                .collect_dynamic_lights(focus_pos, safe_time, MAX_GPU_DYN_LIGHTS)
+                .into_iter()
+                .enumerate()
+            {
+                dyn_light_pos[i] = [slot.position[0], slot.position[1], slot.position[2], 0.0];
+                dyn_light_dir[i] = [slot.direction[0], slot.direction[1], slot.direction[2], 0.0];
+                dyn_light_col[i] = [
+                    slot.colour[0],
+                    slot.colour[1],
+                    slot.colour[2],
+                    if slot.lights_level { 1.0 } else { 0.0 },
+                ];
+                dyn_light_dist_atten[i] = [
+                    slot.dist_attenuation[0],
+                    slot.dist_attenuation[1],
+                    slot.dist_attenuation[2],
+                    0.0,
+                ];
+                dyn_light_ang_atten[i] = [
+                    slot.ang_attenuation[0],
+                    slot.ang_attenuation[1],
+                    slot.ang_attenuation[2],
+                    0.0,
+                ];
+                dyn_light_aabb_center[i] = [
+                    slot.aabb_center[0],
+                    slot.aabb_center[1],
+                    slot.aabb_center[2],
+                    1.0,
+                ];
+                dyn_light_aabb_extent[i] = [
+                    slot.aabb_half_extents[0],
+                    slot.aabb_half_extents[1],
+                    slot.aabb_half_extents[2],
+                    0.0,
+                ];
+            }
         }
 
         FrameUniforms {
@@ -860,12 +937,19 @@ impl Camera {
             fog_colour,
             light_ambient,
             light_direction,
-            sh_coeffs,
+            light_diffuse,
+            dir_zone_aabb_center,
+            dir_zone_aabb_extent,
+            dir_zone_ambient,
+            dir_zone_dir,
+            dir_zone_col,
             dyn_light_pos,
             dyn_light_dir,
             dyn_light_col,
             dyn_light_dist_atten,
             dyn_light_ang_atten,
+            dyn_light_aabb_center,
+            dyn_light_aabb_extent,
             diagnostic: diagnostic as u32,
             time_sec: safe_time,
             fade_alpha: self.fade_alpha.clamp(0.0, 1.0),

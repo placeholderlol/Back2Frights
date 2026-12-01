@@ -486,7 +486,7 @@ impl ShCoefficients {
     }
 }
 
-/// GPU-ready slot matching `g_av3Light*[i]` (up to 3 simultaneous dynamic lights).
+/// GPU-ready slot matching `g_av3Light*[i]` with its authored AABB bounds.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct DynamicLightSample {
     pub position: [f32; 3],
@@ -494,6 +494,9 @@ pub struct DynamicLightSample {
     pub colour: [f32; 3],
     pub dist_attenuation: [f32; 3],
     pub ang_attenuation: [f32; 3],
+    pub aabb_center: [f32; 3],
+    pub aabb_half_extents: [f32; 3],
+    pub lights_level: bool,
 }
 
 /// Evaluated lighting environment at a world position and timestamp.
@@ -683,6 +686,9 @@ impl SceneLighting {
                     colour,
                     dist_attenuation: dist_att,
                     ang_attenuation: [1.0, 0.0, 0.0],
+                    aabb_center: light.aabb_center_d3d9,
+                    aabb_half_extents: light.aabb_half_extents,
+                    lights_level: light.lights_level,
                 },
             });
         }
@@ -726,6 +732,9 @@ impl SceneLighting {
                     colour: spot.colour_rgb,
                     dist_attenuation: dist_att,
                     ang_attenuation: ang_att,
+                    aabb_center: spot.aabb_center_d3d9,
+                    aabb_half_extents: spot.aabb_half_extents,
+                    lights_level: spot.lights_level,
                 },
             });
         }
@@ -741,6 +750,110 @@ impl SceneLighting {
             *dst = src.sample;
         }
         out
+    }
+
+    /// Collect up to `max_lights` enabled dynamic lights (point + spot) sorted by squared
+    /// distance from `ref_pos_d3d9` to each light's AABB, preserving each light's authored AABB
+    /// for per-fragment/per-object gating in the shader.
+    pub fn collect_dynamic_lights(
+        &self,
+        ref_pos_d3d9: [f32; 3],
+        time_sec: f32,
+        max_lights: usize,
+    ) -> Vec<DynamicLightSample> {
+        let mut candidates: Vec<(f32, usize, DynamicLightSample)> = Vec::new();
+
+        for light in &self.point_lights {
+            if !light.enabled {
+                continue;
+            }
+            let colour = light.evaluate_colour(time_sec);
+            if max3(colour) <= 0.0 {
+                continue;
+            }
+            let dist_att = light
+                .distance_func
+                .coefficients(light.reference_distance, light.reference_brightness);
+            let d2 = aabb_dist_sq(
+                ref_pos_d3d9,
+                light.aabb_center_d3d9,
+                light.aabb_half_extents,
+            );
+            candidates.push((
+                d2,
+                light.entity_index,
+                DynamicLightSample {
+                    position: light.position_d3d9,
+                    direction: [1.0, 0.0, 0.0],
+                    colour,
+                    dist_attenuation: dist_att,
+                    ang_attenuation: [1.0, 0.0, 0.0],
+                    aabb_center: light.aabb_center_d3d9,
+                    aabb_half_extents: light.aabb_half_extents,
+                    lights_level: light.lights_level,
+                },
+            ));
+        }
+
+        for spot in &self.spot_lights {
+            if !spot.enabled || max3(spot.colour_rgb) <= 0.0 {
+                continue;
+            }
+            let dist_att = spot
+                .distance_func
+                .coefficients(spot.reference_distance, spot.reference_brightness);
+            let ang_att = spot.angle_func.coefficients(spot.cutoff_angle_deg);
+            let dir = normalize_or_default(spot.direction_d3d9, [0.0, -1.0, 0.0]);
+            let d2 = aabb_dist_sq(ref_pos_d3d9, spot.aabb_center_d3d9, spot.aabb_half_extents);
+            candidates.push((
+                d2,
+                spot.entity_index,
+                DynamicLightSample {
+                    position: spot.position_d3d9,
+                    direction: dir,
+                    colour: spot.colour_rgb,
+                    dist_attenuation: dist_att,
+                    ang_attenuation: ang_att,
+                    aabb_center: spot.aabb_center_d3d9,
+                    aabb_half_extents: spot.aabb_half_extents,
+                    lights_level: spot.lights_level,
+                },
+            ));
+        }
+
+        candidates.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        candidates
+            .into_iter()
+            .take(max_lights)
+            .map(|(_, _, s)| s)
+            .collect()
+    }
+
+    /// Collect up to `max_zones` enabled directional light zones sorted by squared distance
+    /// from `ref_pos_d3d9` to each zone's AABB for per-fragment evaluation in the shader.
+    pub fn collect_directional_zones(
+        &self,
+        ref_pos_d3d9: [f32; 3],
+        max_zones: usize,
+    ) -> Vec<&DirectionalLightZone> {
+        let mut zones: Vec<(f32, usize, &DirectionalLightZone)> = self
+            .directional_zones
+            .iter()
+            .filter(|z| z.enabled)
+            .map(|z| {
+                (
+                    aabb_dist_sq(ref_pos_d3d9, z.aabb_center_d3d9, z.aabb_half_extents),
+                    z.entity_index,
+                    z,
+                )
+            })
+            .collect();
+        zones.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        zones
+            .into_iter()
+            .take(max_zones)
+            .map(|(_, _, z)| z)
+            .collect()
     }
 }
 
@@ -1224,6 +1337,13 @@ fn aabb_contains(pos: [f32; 3], center: [f32; 3], half_extents: [f32; 3]) -> boo
     (pos[0] - center[0]).abs() <= half_extents[0]
         && (pos[1] - center[1]).abs() <= half_extents[1]
         && (pos[2] - center[2]).abs() <= half_extents[2]
+}
+
+fn aabb_dist_sq(pos: [f32; 3], center: [f32; 3], half_extents: [f32; 3]) -> f32 {
+    let dx = ((pos[0] - center[0]).abs() - half_extents[0]).max(0.0);
+    let dy = ((pos[1] - center[1]).abs() - half_extents[1]).max(0.0);
+    let dz = ((pos[2] - center[2]).abs() - half_extents[2]).max(0.0);
+    dx * dx + dy * dy + dz * dz
 }
 
 fn dist_sq(a: [f32; 3], b: [f32; 3]) -> f32 {

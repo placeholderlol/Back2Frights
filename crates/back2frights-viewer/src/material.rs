@@ -76,6 +76,8 @@ pub enum MaterialLighting {
     #[default]
     Preview = 0,
     Unlit = 1,
+    /// Dynamically lit static level geometry (only receives dynamic lights with `m_bLightsLevel == true`).
+    LevelLit = 2,
 }
 
 /// Shader technique mapped from PC `.fxo` effects to the viewer's WGSL shaders.

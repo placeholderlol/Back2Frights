@@ -712,6 +712,7 @@ impl SceneData {
 
         let mut instances: Vec<ModelInstance<'_>> = Vec::new();
         let mut instance_regions: Vec<Option<usize>> = Vec::new();
+        let mut instance_is_level_geometry: Vec<bool> = Vec::new();
         let mut seen_region_models: HashSet<String> = HashSet::new();
         let mut loaded_regions = HashSet::new();
         let mut used_model_indices: HashSet<usize> = HashSet::new();
@@ -782,6 +783,7 @@ impl SceneData {
                         {
                             instances.push(ModelInstance::identity(&models[model_idx].1));
                             instance_regions.push(region_index);
+                            instance_is_level_geometry.push(true);
                             loaded_regions.insert(placement_name.to_ascii_lowercase());
                             used_model_indices.insert(model_idx);
                             stats.static_region_models += 1;
@@ -805,6 +807,7 @@ impl SceneData {
                             world_transform,
                         });
                         instance_regions.push(region_index);
+                        instance_is_level_geometry.push(false);
                         used_model_indices.insert(model_idx);
                         stats.placed_instances += 1;
                     } else if missing_model_set.insert(key) {
@@ -828,6 +831,7 @@ impl SceneData {
             skybox_instance_index = Some(instances.len());
             instances.push(ModelInstance::identity(&models[sky_idx].1));
             instance_regions.push(None);
+            instance_is_level_geometry.push(false);
             used_model_indices.insert(sky_idx);
         }
 
@@ -838,6 +842,7 @@ impl SceneData {
             scene_name,
             &instances,
             Some(&instance_regions),
+            Some(&instance_is_level_geometry),
             skybox_instance_index,
             skew_params,
             textures,
@@ -965,6 +970,7 @@ impl SceneData {
             instances,
             instance_regions,
             None,
+            None,
             SkewParams::default(),
             textures,
             texture_map,
@@ -978,6 +984,7 @@ impl SceneData {
         scene_name: String,
         instances: &[ModelInstance<'_>],
         instance_regions: Option<&[Option<usize>]>,
+        level_geometry_flags: Option<&[bool]>,
         skybox_instance_index: Option<usize>,
         skew_params: SkewParams,
         textures: Vec<SceneTexture>,
@@ -996,6 +1003,9 @@ impl SceneData {
 
         for (instance_index, instance) in instances.iter().enumerate() {
             let is_skybox = skybox_instance_index == Some(instance_index);
+            let is_level_geometry = level_geometry_flags
+                .and_then(|flags| flags.get(instance_index).copied())
+                .unwrap_or(false);
             let region_index = instance_regions
                 .and_then(|regions| regions.get(instance_index).copied())
                 .flatten();
@@ -1092,6 +1102,7 @@ impl SceneData {
                     };
                     let merge_key = (
                         region_index,
+                        is_level_geometry,
                         texture_index,
                         color_key,
                         pc_state,
@@ -1109,6 +1120,12 @@ impl SceneData {
                         }
                         if let Some(state) = pc_state {
                             let mut mat_state = state.material_state();
+                            if is_level_geometry
+                                && !is_skybox
+                                && mat_state.lighting == crate::material::MaterialLighting::Preview
+                            {
+                                mat_state.lighting = crate::material::MaterialLighting::LevelLit;
+                            }
                             if is_skybox {
                                 mat_state.sky_follow_camera = true;
                                 mat_state.shader = ShaderTechnique::Sky;

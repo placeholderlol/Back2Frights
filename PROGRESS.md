@@ -42,8 +42,7 @@ REA enumerated 9,154 procedures in `Scooby.exe`, decompiled the entry point and 
 
 ## Open Discrepancies & Next Decision
 
-The classic renderer now integrates PC `.fxo` shader techniques, skeletal animation, original L2 SH + 3 dynamic lights, view-Z distance fog, trigger-driven region visibility, level skyboxes, `_Skewing` animated props, and 6-plane AABB frustum culling. Known remaining classic-renderer discrepancies documented for follow-up:
-- Dynamic lighting currently evaluates at the camera eye position rather than per-instance world center.
+The classic renderer now integrates PC `.fxo` shader techniques, skeletal animation, per-world-position L2 SH directional zones + up to 8 AABB- & `m_bLightsLevel`-gated dynamic lights, view-Z distance fog, trigger-driven region visibility, level skyboxes, `_Skewing` animated props, and 6-plane AABB frustum culling. Known remaining classic-renderer discrepancies documented for follow-up:
 - Frustum culling runs per GPU batch using the verified 6-plane AABB test; per-draw `max_dist` distance culling and descriptor `+0x40` hierarchical skip-node traversal (`0x4a83f0`) remain future optimizations.
 - `AreaTriggerVolume` treats `m_v4Extent` as half-extents (visually aligned in `streamingtest` and `E2_L1`); internal `&DAT_006b9cf8` OBB containment decompilation remains open.
 - Runtime device state `+0xe58` bit `0x80` override, side-by-side frame capture parity against `Scooby.exe`, and the Windows build remain unverified.
