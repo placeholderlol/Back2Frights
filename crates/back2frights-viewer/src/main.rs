@@ -387,6 +387,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             all_regions: cli.all_regions,
             trigger_regions: cli.trigger_regions,
             regions: cli.regions.clone(),
+            hide_gameplay_characters: cli.cutscene.is_some(),
         };
         let (scene, stats, render_data, loaded_hunks) = if cli.legacy_materials {
             let (scene, stats) = SceneData::from_level_packfile(&cli.packfile, &options)?;
@@ -553,13 +554,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(cutscene) = &mut cutscene_player {
         let (frame, cam_pose, _) = cutscene.apply_at_time(&mut scene, cli.time)?;
         camera.set_cutscene_pose(Some(cam_pose));
+        camera.set_fade_alpha(frame.fade_alpha);
         eprintln!(
-            "Cutscene '{}' at t={:.2}s -> shot {} ('{}', local_t={:.2}s, eye={:?}, fwd={:?}, fade={:.2})",
+            "Cutscene '{}' at t={:.2}s -> shot {} ('{}', local_t={:.2}s, fov={:.1}deg, eye={:?}, fwd={:?}, fade={:.2})",
             cutscene.name(),
             cli.time,
             frame.shot_index + 1,
             frame.clip_name,
             frame.shot_time_sec,
+            cam_pose.fov_y_deg,
             cam_pose.eye,
             cam_pose.forward,
             frame.fade_alpha,

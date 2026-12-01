@@ -4,7 +4,7 @@ use thiserror::Error;
 
 use super::{
     AnimationClipData, AnimationError, DataTable, DataTableError, Model, PlaybackMode,
-    evaluate_skeleton_pose,
+    evaluate_skeleton_pose, wrap_clip_time,
 };
 
 const MAX_CUTSCENE_ACTORS: usize = 15;
@@ -279,13 +279,57 @@ pub fn evaluate_cutscene_camera(
     let eye = [m[12], m[13], m[14]];
     let forward = normalize_or([m[8], m[9], m[10]], [0.0, 0.0, 1.0]);
     let up = normalize_or([m[4], m[5], m[6]], [0.0, 1.0, 0.0]);
+    let fov_y_deg = sample_camera_fov_y_deg(clip, shot_time_sec);
 
     Ok(CutsceneCameraPose {
         eye,
         forward,
         up,
-        fov_y_deg: DEFAULT_CAMERA_FOV_Y_DEG,
+        fov_y_deg,
     })
+}
+
+/// Evaluate authored per-keyframe camera vertical FOV (degrees) from the camera clip's
+/// `extra_channel[3]` (`Scooby.exe` `FUN_004e6465`, `ev_742e8260...`).
+///
+/// Falls back to [`DEFAULT_CAMERA_FOV_Y_DEG`] (`45.0°`) when no extra channel is authored
+/// or the sampled value is outside `(1.0..=170.0)`.
+pub fn sample_camera_fov_y_deg(clip: &AnimationClipData, shot_time_sec: f32) -> f32 {
+    let Some(track) = clip.tracks.first() else {
+        return DEFAULT_CAMERA_FOV_Y_DEG;
+    };
+    if track.keyframes.is_empty() {
+        return DEFAULT_CAMERA_FOV_Y_DEG;
+    }
+    let t = wrap_clip_time(shot_time_sec, clip.duration_sec, PlaybackMode::Clamp);
+    let keys = &track.keyframes;
+    let raw_fov = if keys.len() == 1 || t <= keys[0].time_sec {
+        keys[0].extra_channel.map(|e| e[3].abs())
+    } else if t >= keys[keys.len() - 1].time_sec {
+        keys[keys.len() - 1].extra_channel.map(|e| e[3].abs())
+    } else {
+        let next_idx = keys.partition_point(|k| k.time_sec <= t);
+        let prev = &keys[next_idx - 1];
+        let next = &keys[next_idx];
+        match (prev.extra_channel, next.extra_channel) {
+            (Some(a), Some(b)) => {
+                let dt = next.time_sec - prev.time_sec;
+                let alpha = if dt > 1e-6 {
+                    ((t - prev.time_sec) / dt).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                Some((a[3] + (b[3] - a[3]) * alpha).abs())
+            }
+            (Some(a), None) => Some(a[3].abs()),
+            (None, Some(b)) => Some(b[3].abs()),
+            (None, None) => None,
+        }
+    };
+    match raw_fov {
+        Some(fov) if fov.is_finite() && (1.0..=170.0).contains(&fov) => fov,
+        _ => DEFAULT_CAMERA_FOV_Y_DEG,
+    }
 }
 
 fn normalize_or(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {

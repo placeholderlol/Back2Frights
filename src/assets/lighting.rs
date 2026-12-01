@@ -650,7 +650,6 @@ impl SceneLighting {
         time_sec: f32,
     ) -> [DynamicLightSample; 3] {
         struct RankedLight {
-            in_aabb: bool,
             strength: f32,
             entity_index: usize,
             sample: DynamicLightSample,
@@ -659,7 +658,9 @@ impl SceneLighting {
         let mut candidates = Vec::new();
 
         for light in &self.point_lights {
-            if !light.enabled {
+            if !light.enabled
+                || !aabb_contains(pos_d3d9, light.aabb_center_d3d9, light.aabb_half_extents)
+            {
                 continue;
             }
             let colour = light.evaluate_colour(time_sec);
@@ -673,9 +674,7 @@ impl SceneLighting {
             let d = dist_sq(pos_d3d9, light.position_d3d9).sqrt();
             let denom = (dist_att[0] + dist_att[1] * d + dist_att[2] * d * d).max(1e-4);
             let strength = peak / denom;
-            let in_aabb = aabb_contains(pos_d3d9, light.aabb_center_d3d9, light.aabb_half_extents);
             candidates.push(RankedLight {
-                in_aabb,
                 strength,
                 entity_index: light.entity_index,
                 sample: DynamicLightSample {
@@ -689,7 +688,9 @@ impl SceneLighting {
         }
 
         for spot in &self.spot_lights {
-            if !spot.enabled {
+            if !spot.enabled
+                || !aabb_contains(pos_d3d9, spot.aabb_center_d3d9, spot.aabb_half_extents)
+            {
                 continue;
             }
             let peak = max3(spot.colour_rgb);
@@ -716,9 +717,7 @@ impl SceneLighting {
                 1.0
             };
             let strength = (peak / denom) * ang_factor;
-            let in_aabb = aabb_contains(pos_d3d9, spot.aabb_center_d3d9, spot.aabb_half_extents);
             candidates.push(RankedLight {
-                in_aabb,
                 strength,
                 entity_index: spot.entity_index,
                 sample: DynamicLightSample {
@@ -732,9 +731,8 @@ impl SceneLighting {
         }
 
         candidates.sort_by(|a, b| {
-            b.in_aabb
-                .cmp(&a.in_aabb)
-                .then_with(|| b.strength.total_cmp(&a.strength))
+            b.strength
+                .total_cmp(&a.strength)
                 .then_with(|| a.entity_index.cmp(&b.entity_index))
         });
 

@@ -31,8 +31,10 @@ Verified via `FUN_004e56f6` (`ev_aed81bea4da292cdffaedba1a73d2d862ff41d5bf1c920b
 - Each shot's duration is `camera_clip.duration_sec + 1.0 / 30.0` (`0.033333335`s).
 - On shot `i`, each actor whose `RenderModelTemplate` contains a clip named `"shot%02d"` is shown and plays that clip in sync; actors without a clip for shot `i` are hidden.
 - The 0-vertex `*Camera` model is evaluated via the standard skeleton evaluator (`FUN_004a4a10` -> `evaluate_skeleton_pose`); its evaluated D3D9 bone world matrix supplies `eye` (row 3), `up` (row 1), and `forward` (row 2).
+- Authored per-keyframe vertical FOV (degrees) is stored in the camera track's `extra_channel[3]` (`channel_mask & 0x08`, `FUN_004e6465`), interpolated per frame (e.g. `70.0°` -> `35.0°` in `E2L1_GangIntro`, `55.0°` in `ClubhouseIntro`, `65.0°` / `25.0°` / `17.22°..25.0°` / `15.0°` in `E1EstabMystery`), falling back to `45.0°` when absent.
+- Fullscreen black fade-in/fade-out (`CutsceneFrameState::fade_alpha`) modulates both clear color and fragment output in `back2frights-viewer`, and live gameplay `EntityPlacement` characters (`Boss*`, `Enemy*`, `Character*`, `NPC*`, `Player*`) are hidden while a cutscene is active so static stage props remain without T-posing gameplay actors photobombing.
 
 ## Verification
 
-- **Synthetic tests:** `tests/cutscene.rs` validates `CutSceneDescriptionTable` parsing, `"shot%02d"` ordering, shot duration padding, and fade-in/fade-out alpha curves.
-- **Visual verification:** Rendered multiple shots of both `E1Wow_GangIntro` (`E1_L1_LOAD_01`, 6 shots, 25.53s, 6 actors) and `E2L1_GangIntro` (`E2_L1_LOAD_01`, 8 shots, 39.33s, 6 actors) in `back2frights-viewer`, confirming accurate camera framing, Mystery Machine motion, and synchronized Fred/Shaggy/Scooby skeletal animation.
+- **Synthetic tests:** `tests/cutscene.rs` validates `CutSceneDescriptionTable` parsing, `"shot%02d"` ordering, shot duration padding, fade-in/fade-out alpha curves, and `extra_channel[3]` camera FOV interpolation/fallback.
+- **Visual verification:** Rendered multiple shots of `E1Wow_GangIntro`, `E2L1_GangIntro` (including `t=0.0s` solid-black fade-in, `t=0.5s` half fade-in, and authored `70°`/`35°` FOV), `ClubhouseIntro` (31 shots, 89.27s, authored `55°` FOV with natural PC lighting), and `E1EstabMystery` (13 shots, 38.73s, authored `25°`/`45°` FOV with gameplay `BossPhantom`/`EnemyBlackSkeleton` placements hidden) in `back2frights-viewer`.

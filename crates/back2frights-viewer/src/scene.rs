@@ -81,6 +81,18 @@ pub struct LevelLoadOptions {
     pub all_regions: bool,
     pub trigger_regions: bool,
     pub regions: Vec<String>,
+    pub hide_gameplay_characters: bool,
+}
+
+/// Returns true if an `EntityPlacement` model stem represents a live gameplay character,
+/// enemy, boss, or NPC that should be hidden while an in-engine cutscene is playing.
+pub(crate) fn is_gameplay_character_stem(stem: &str) -> bool {
+    let lower = stem.to_ascii_lowercase();
+    lower.starts_with("boss")
+        || lower.starts_with("enemy")
+        || lower.starts_with("character")
+        || lower.starts_with("npc")
+        || lower.starts_with("player")
 }
 
 /// Summary counters returned when assembling a level scene.
@@ -518,6 +530,7 @@ impl SceneData {
             scene_name,
             use_pc_states,
             level_descriptor,
+            options.hide_gameplay_characters,
         )?;
         Ok((scene, stats, render_data, buffers))
     }
@@ -638,7 +651,7 @@ impl SceneData {
         aliases: &[(String, String)],
         scene_name: String,
     ) -> Result<(Self, LevelLoadStats), ViewerError> {
-        Self::build_level_hunks_with_lighting(hunk_buffers, aliases, scene_name, false, None)
+        Self::build_level_hunks_with_lighting(hunk_buffers, aliases, scene_name, false, None, false)
             .map(|(scene, stats, _)| (scene, stats))
     }
 
@@ -648,6 +661,7 @@ impl SceneData {
         scene_name: String,
         use_pc_states: bool,
         level_descriptor: Option<LevelDescriptorEntry>,
+        hide_gameplay_characters: bool,
     ) -> Result<(Self, LevelLoadStats, SceneRenderData), ViewerError> {
         let mut textures = Vec::new();
         let mut texture_map: HashMap<String, usize> = HashMap::new();
@@ -779,6 +793,9 @@ impl SceneData {
                     let Some(stem) = entity.primary_model_stem() else {
                         continue;
                     };
+                    if hide_gameplay_characters && is_gameplay_character_stem(stem) {
+                        continue;
+                    }
                     let key = stem.to_ascii_lowercase();
                     if let Some(&model_idx) = model_map.get(&key) {
                         let world_transform =
@@ -1698,5 +1715,17 @@ mod tests {
         let sx = InstanceTransform::from_row_major(&singular);
         assert!(!sx.flip_winding);
         assert_eq!(sx.transform_normal([1.0, 0.0, 0.0]), [0.0, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn gameplay_character_stem_filter_excludes_actors_and_keeps_props() {
+        assert!(is_gameplay_character_stem("BossPhantom"));
+        assert!(is_gameplay_character_stem("EnemyBlackSkeleton"));
+        assert!(is_gameplay_character_stem("CharacterScooby"));
+        assert!(is_gameplay_character_stem("NPCAnna"));
+        assert!(is_gameplay_character_stem("PlayerStart"));
+        assert!(!is_gameplay_character_stem("E1HSParCan"));
+        assert!(!is_gameplay_character_stem("E1HSDESTPropTree1"));
+        assert!(!is_gameplay_character_stem("VelmaTerminal"));
     }
 }

@@ -14,7 +14,7 @@ struct FrameUniforms {
     dyn_light_ang_atten: array<vec4<f32>, 3>,
     diagnostic: u32,
     time_sec: f32,
-    _pad0: u32,
+    fade_alpha: f32,
     _pad1: u32,
 };
 
@@ -152,7 +152,8 @@ fn evaluate_dynamic_lights(world_pos: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
         let ndotl = max(-dot(n, l_from_light), 0.0);
         total += col * (ang_atten * dist_atten * ndotl);
     }
-    return total;
+    // D3D9 vs_2_0 clamps oD1 (COLOR1) to [0, 1] before pixel shader interpolation.
+    return clamp(total, vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
 @vertex
@@ -281,6 +282,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         if frame.diagnostic == VIEW_LIT {
             water_rgb = mix(water_rgb, frame.fog_colour.rgb, in.fog_factor);
         }
+        water_rgb *= 1.0 - clamp(frame.fade_alpha, 0.0, 1.0);
         return vec4<f32>(water_rgb, output_alpha);
     }
 
@@ -301,7 +303,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     if material.lighting != 0u {
         // Static unlit geometry (draw.flags & 0x0400 == 0) still receives original distance fog.
         let fogged = mix(albedo, frame.fog_colour.rgb, in.fog_factor);
-        return vec4<f32>(fogged, output_alpha);
+        let faded = fogged * (1.0 - clamp(frame.fade_alpha, 0.0, 1.0));
+        return vec4<f32>(faded, output_alpha);
     }
 
     let v = normalize(frame.camera_pos.xyz - in.world_pos);
@@ -346,6 +349,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     }
 
     lit = mix(lit, frame.fog_colour.rgb, in.fog_factor);
+    lit *= 1.0 - clamp(frame.fade_alpha, 0.0, 1.0);
     return vec4<f32>(lit, output_alpha);
 }
 

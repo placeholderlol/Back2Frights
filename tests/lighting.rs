@@ -334,10 +334,12 @@ fn extracts_lights_from_synthetic_placements_and_evaluates_ranking() {
     assert_eq!(eval_inside.dynamic_lights[0].position, [-4.0, 2.0, -3.0]);
     assert_eq!(eval_inside.dynamic_lights[1].position, [2.0, 5.0, 1.0]);
 
-    // Evaluate outside all zones -> falls back to level defaults
+    // Evaluate outside all zones -> falls back to level defaults and excludes out-of-AABB dynamic lights
     let eval_outside = scene.evaluate_at([100.0, 0.0, 0.0], 0.0);
     assert_eq!(eval_outside.ambient_rgb, defaults.ambient_rgb);
     assert_eq!(eval_outside.directional_toward_light, [0.0, 1.0, 0.0]);
+    assert_eq!(eval_outside.dynamic_lights[0].colour, [0.0, 0.0, 0.0]);
+    assert_eq!(eval_outside.dynamic_lights[1].colour, [0.0, 0.0, 0.0]);
 }
 
 #[test]

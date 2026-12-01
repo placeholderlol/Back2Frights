@@ -1,6 +1,6 @@
 use back2frights_packfile::assets::{
-    AnimationClipData, CutsceneDescription, CutsceneTimeline, DataTable, HunkFile,
-    parse_cutscene_descriptions,
+    AnimationClipData, AnimationKeyframe, AnimationTrack, CutsceneDescription, CutsceneTimeline,
+    DataTable, HunkFile, TrackChannelMask, parse_cutscene_descriptions, sample_camera_fov_y_deg,
 };
 
 fn push_chunk(out: &mut Vec<u8>, tag: u32, payload: &[u8]) {
@@ -135,4 +135,48 @@ fn parses_cutscene_table_and_evaluates_shot_timeline_and_fades() {
         },
         *desc
     );
+}
+
+#[test]
+fn samples_authored_camera_fov_from_extra_channel_with_interpolation_and_fallback() {
+    let zoom_clip = AnimationClipData {
+        name: "shot03".to_owned(),
+        hash: 3,
+        duration_sec: 4.0,
+        tracks: vec![AnimationTrack {
+            node_hash: 1,
+            node_index: Some(0),
+            channel_mask: TrackChannelMask(0x0e),
+            keyframes: vec![
+                AnimationKeyframe {
+                    time_sec: 0.0,
+                    rotation: None,
+                    translation: None,
+                    scale: None,
+                    extra_channel: Some([0.0, 0.0, 0.0, 20.0]),
+                },
+                AnimationKeyframe {
+                    time_sec: 4.0,
+                    rotation: None,
+                    translation: None,
+                    scale: None,
+                    extra_channel: Some([0.0, 0.0, 0.0, 60.0]),
+                },
+            ],
+        }],
+        events: Vec::new(),
+    };
+    assert!((sample_camera_fov_y_deg(&zoom_clip, 0.0) - 20.0).abs() < 1e-4);
+    assert!((sample_camera_fov_y_deg(&zoom_clip, 2.0) - 40.0).abs() < 1e-4);
+    assert!((sample_camera_fov_y_deg(&zoom_clip, 4.0) - 60.0).abs() < 1e-4);
+    assert!((sample_camera_fov_y_deg(&zoom_clip, 10.0) - 60.0).abs() < 1e-4);
+
+    let fallback_clip = AnimationClipData {
+        name: "shot01".to_owned(),
+        hash: 1,
+        duration_sec: 1.0,
+        tracks: Vec::new(),
+        events: Vec::new(),
+    };
+    assert!((sample_camera_fov_y_deg(&fallback_clip, 0.5) - 45.0).abs() < 1e-4);
 }

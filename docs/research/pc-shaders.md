@@ -53,7 +53,8 @@ Decompiling `Scooby.exe` (`FUN_004adcf0`, `FUN_004ad930`, `FUN_004b1890`) alongs
   - `diffuse.fxo` `vs_2_0 @ 0xb310` evaluates `g_SHCoefficients[0..8]` against world-space normal `N` in the exact same basis order and multiplies by `vertex_color.rgb * diffuseColour.rgb` into `oD0.rgb`.
   - `FUN_004ad930` (`ev_777140b9...`) supplies the fallback when no lighting environment is active: `g_v3LightAmbient = 0xff1a1a1a`, `g_v3LightDiffuse = 0xffe5e5e5`, `g_v3LightDirection = [0, 1, 0]`.
 - **3 Dynamic Lights (`diffuse.fxo` `vs_2_0 @ 0xb310` & `ps_2_0 @ 0x1e3c`)**:
-  - For each slot `i ∈ 0..3`: `L = normalize(world_pos - pos_i)`, `d = length(world_pos - pos_i)`, `cosθ = dot(dir_i, L)`, `ang = max(dot(ang_i, (1, cosθ, cosθ²)), 0)`, `dist = 1 / dot(dist_i, (1, d, d²))`, `ndotl = max(-dot(N, L), 0)`, summed into `oD1.rgb`.
+  - Point and spot lights are gated by their authored AABB volume (`aabb_contains`) before ranking up to 3 active slots (`SceneLighting::evaluate_dynamic_lights`), preventing distant low-falloff lights (such as `clubhouse`'s `LightPoint_LightPoint1` with `reference_brightness = 0.9999`) from tinting actors outside their room.
+  - For each slot `i ∈ 0..3`: `L = normalize(world_pos - pos_i)`, `d = length(world_pos - pos_i)`, `cosθ = dot(dir_i, L)`, `ang = max(dot(ang_i, (1, cosθ, cosθ²)), 0)`, `dist = 1 / dot(dist_i, (1, d, d²))`, `ndotl = max(-dot(N, L), 0)`, summed into `oD1.rgb` (clamped to `[0, 1]` matching D3D9 `COLOR1`).
   - `ps_2_0 @ 0x1e3c` combines lighting as `(oD0.rgb + g_v3LightAmbient) * diffuseTex.rgb + oD1.rgb` (dynamic lights are added post-albedo).
 - **Distance Fog (`FUN_004b1890`, `ev_6a70c54f...`, & `diffuse.fxo`)**:
   - `g_v4FogParams = [start, end, (end > start) ? 1/(end - start) : 0, fog_type]`.

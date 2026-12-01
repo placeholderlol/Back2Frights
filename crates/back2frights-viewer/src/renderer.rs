@@ -81,7 +81,8 @@ struct FrameUniforms {
     dyn_light_ang_atten: [[f32; 4]; 3],
     diagnostic: u32,
     time_sec: f32,
-    _padding: [u32; 2],
+    fade_alpha: f32,
+    _padding: u32,
 }
 
 fn default_pc_evaluated_lighting() -> EvaluatedLighting {
@@ -295,6 +296,7 @@ pub struct Camera {
     initial_fly_speed: f32,
     turntable: bool,
     cutscene_override: Option<CutsceneCameraPose>,
+    fade_alpha: f32,
 }
 
 impl Camera {
@@ -388,12 +390,22 @@ impl Camera {
             initial_fly_speed: fly_speed,
             turntable: false,
             cutscene_override: None,
+            fade_alpha: 0.0,
         }
     }
 
     /// Override the active camera with a skeleton-evaluated cutscene camera pose (or clear it).
     pub fn set_cutscene_pose(&mut self, pose: Option<CutsceneCameraPose>) {
         self.cutscene_override = pose;
+    }
+
+    /// Set fullscreen black fade-in/fade-out opacity (`0.0` = visible, `1.0` = solid black).
+    pub fn set_fade_alpha(&mut self, fade_alpha: f32) {
+        self.fade_alpha = if fade_alpha.is_finite() {
+            fade_alpha.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
     }
 
     pub fn mode(&self) -> CameraMode {
@@ -856,7 +868,8 @@ impl Camera {
             dyn_light_ang_atten,
             diagnostic: diagnostic as u32,
             time_sec: safe_time,
-            _padding: [0; 2],
+            fade_alpha: self.fade_alpha.clamp(0.0, 1.0),
+            _padding: 0,
         }
     }
 
@@ -1572,13 +1585,20 @@ impl GpuRenderer {
         self.queue
             .write_buffer(&self.frame_uniform_buffer, 0, bytemuck::bytes_of(uniforms));
 
+        let clear_scale = f64::from(1.0 - uniforms.fade_alpha.clamp(0.0, 1.0));
+        let clear_color = wgpu::Color {
+            r: CLEAR_COLOR.r * clear_scale,
+            g: CLEAR_COLOR.g * clear_scale,
+            b: CLEAR_COLOR.b * clear_scale,
+            a: CLEAR_COLOR.a,
+        };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("viewer-render-pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: color_view,
                 resolve_target: None,
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(CLEAR_COLOR),
+                    load: wgpu::LoadOp::Clear(clear_color),
                     store: wgpu::StoreOp::Store,
                 },
             })],
@@ -2766,8 +2786,9 @@ impl<'options> ViewerApp<'options> {
                 }
             }
             match cutscene.apply_at_time(&mut self.scene, self.elapsed_time) {
-                Ok((_frame, cam_pose, dirty)) => {
+                Ok((frame, cam_pose, dirty)) => {
                     self.camera.set_cutscene_pose(Some(cam_pose));
+                    self.camera.set_fade_alpha(frame.fade_alpha);
                     if !dirty.is_empty() {
                         state.renderer.update_vertices(&self.scene, &dirty);
                     }

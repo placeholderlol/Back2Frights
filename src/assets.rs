@@ -31,6 +31,7 @@ pub use collision::{
 pub use cutscene::{
     CutsceneCameraPose, CutsceneDescription, CutsceneError, CutsceneFrameState, CutsceneShot,
     CutsceneTimeline, build_cutscene_shots, evaluate_cutscene_camera, parse_cutscene_descriptions,
+    sample_camera_fov_y_deg,
 };
 pub use datatable::{DataTable, DataTableError, DataTableVersion};
 pub use files::{
