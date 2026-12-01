@@ -193,6 +193,10 @@ struct Cli {
     #[arg(long)]
     diagnostics: bool,
 
+    /// Disable VSync (use AutoNoVsync / Immediate present mode) for uncapped FPS benchmarks
+    #[arg(long)]
+    no_vsync: bool,
+
     /// Disable 6-plane AABB frustum culling
     #[arg(long)]
     no_cull: bool,
@@ -560,6 +564,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 skewing,
                 regions: region_options,
                 lighting: lighting_options,
+                no_vsync: cli.no_vsync,
             },
         )?;
     }

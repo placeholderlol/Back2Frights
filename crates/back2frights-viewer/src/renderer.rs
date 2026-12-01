@@ -1782,6 +1782,7 @@ pub struct WindowOptions {
     pub skewing: Option<SkewingAnimator>,
     pub regions: RegionRenderOptions,
     pub lighting: LightingOptions,
+    pub no_vsync: bool,
 }
 
 /// Open an interactive native window with custom camera and diagnostic settings.
@@ -2005,6 +2006,7 @@ struct ViewerApp<'options> {
     region_visibility: RegionVisibility,
     show_triggers: bool,
     lighting: LightingOptions,
+    no_vsync: bool,
     state: Option<WindowState>,
     fatal_error: Option<ViewerError>,
 }
@@ -2050,6 +2052,7 @@ impl<'options> ViewerApp<'options> {
             region_visibility,
             show_triggers: options.regions.show_triggers,
             lighting: options.lighting,
+            no_vsync: options.no_vsync,
             state: None,
             fatal_error: None,
         })
@@ -2100,7 +2103,11 @@ impl<'options> ViewerApp<'options> {
             format,
             width: size.width.max(1),
             height: size.height.max(1),
-            present_mode: wgpu::PresentMode::AutoVsync,
+            present_mode: if self.no_vsync {
+                wgpu::PresentMode::AutoNoVsync
+            } else {
+                wgpu::PresentMode::AutoVsync
+            },
             alpha_mode: caps.alpha_modes[0],
             view_formats: vec![],
             desired_maximum_frame_latency: 2,
