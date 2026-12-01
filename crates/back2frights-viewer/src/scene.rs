@@ -85,7 +85,8 @@ pub struct LevelLoadOptions {
 }
 
 /// Returns true if an `EntityPlacement` model stem represents a live gameplay character,
-/// enemy, boss, or NPC that should be hidden while an in-engine cutscene is playing.
+/// enemy, boss, NPC, or boss-fight hazard prop that should be hidden while an in-engine
+/// cutscene is playing.
 pub(crate) fn is_gameplay_character_stem(stem: &str) -> bool {
     let lower = stem.to_ascii_lowercase();
     lower.starts_with("boss")
@@ -93,6 +94,7 @@ pub(crate) fn is_gameplay_character_stem(stem: &str) -> bool {
         || lower.starts_with("character")
         || lower.starts_with("npc")
         || lower.starts_with("player")
+        || lower.ends_with("parcan")
 }
 
 /// Summary counters returned when assembling a level scene.
@@ -1741,7 +1743,7 @@ mod tests {
         assert!(is_gameplay_character_stem("CharacterScooby"));
         assert!(is_gameplay_character_stem("NPCAnna"));
         assert!(is_gameplay_character_stem("PlayerStart"));
-        assert!(!is_gameplay_character_stem("E1HSParCan"));
+        assert!(is_gameplay_character_stem("E1HSParCan"));
         assert!(!is_gameplay_character_stem("E1HSDESTPropTree1"));
         assert!(!is_gameplay_character_stem("VelmaTerminal"));
     }
