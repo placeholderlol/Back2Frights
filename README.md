@@ -9,9 +9,9 @@
 ![License](https://img.shields.io/badge/License-GPL--3.0--or--later-lightgrey)
 
 <p align="center">
-  <img src="docs/screenshots/e2-l1-street.png" alt="E2_L1 Carnival Street rendered natively in Back2Frights" width="100%" />
+  <img src="docs/screenshots/e2-l1-flythrough.gif" alt="E2_L1 Carnival Street live flythrough rendered natively in Back2Frights" width="100%" />
   <br />
-  <em><code>E2_L1_LOAD_01</code> Carnival Street rendered natively on GNU/Linux via <code>back2frights-viewer</code> (<code>wgpu</code> + Vulkan on AMD Radeon RX 6650 XT) from a user-supplied PC <code>Packfile.dat</code>.</em>
+  <em><code>E2_L1_LOAD_01</code> Carnival Street flythrough rendered natively on GNU/Linux via <code>back2frights-viewer</code> (<code>wgpu</code> + Vulkan on AMD Radeon RX 6650 XT) with original PC shaders, L2 SH + dynamic lights, view-Z fog, skybox, and <code>_Skewing</code> animated props.</em>
 </p>
 
 Back2Frights is a clean-room reimplementation aimed at running *Scooby-Doo! First Frights* natively on GNU/Linux and Windows—preserving the original presentation in **classic mode** while paving the way for **enhanced PBR/ray-traced graphics**, **Rhai scripting & mods**, and an **integrated 3D level and campaign editor**. Players supply their own copy of the original PC game; no proprietary game files, artwork, or original code are distributed in this repository.
