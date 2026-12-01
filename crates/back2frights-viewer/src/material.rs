@@ -111,6 +111,8 @@ pub struct MaterialState {
     pub specular_power: f32,
     pub reflectivity: f32,
     pub secondary_texture_index: Option<usize>,
+    /// Translate skybox geometry by the camera world position (`Scooby.exe` `0x4aa4a0`).
+    pub sky_follow_camera: bool,
 }
 
 impl Default for MaterialState {
@@ -131,6 +133,7 @@ impl Default for MaterialState {
             specular_power: 3.0,
             reflectivity: 0.4,
             secondary_texture_index: None,
+            sky_follow_camera: false,
         }
     }
 }

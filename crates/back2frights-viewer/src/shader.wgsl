@@ -29,6 +29,7 @@ struct MaterialUniforms {
     missing_texture: u32,
     shader_kind: u32,
     reflectivity: f32,
+    sky_follow_camera: u32,
 };
 
 const MATERIAL_LEGACY = 0u;
@@ -172,6 +173,9 @@ fn vs_main(in: VertexInput) -> VertexOutput {
         world_pos.y += 0.04 * (sin(phase.x) + cos(phase.y));
     }
 
+    if material.sky_follow_camera != 0u {
+        world_pos = in.position + frame.camera_pos.xyz;
+    }
     var clip_pos = frame.view_proj * vec4<f32>(world_pos, 1.0);
     if material.shader_kind == SHADER_SKY {
         clip_pos.z = clip_pos.w * 0.999;

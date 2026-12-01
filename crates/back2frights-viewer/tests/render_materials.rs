@@ -665,6 +665,7 @@ fn original_sh_dynamic_lights_and_fog_render_on_gpu() {
         LightingOptions {
             no_fog: false,
             studio_light: false,
+            no_cull: false,
         },
     )
     .unwrap();
@@ -680,6 +681,7 @@ fn original_sh_dynamic_lights_and_fog_render_on_gpu() {
         LightingOptions {
             no_fog: true,
             studio_light: false,
+            no_cull: false,
         },
     )
     .unwrap();

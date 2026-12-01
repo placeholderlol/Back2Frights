@@ -120,12 +120,36 @@ impl Default for LevelLightingDefaults {
     }
 }
 
+/// Per-level `_Skewing` animated prop parameters from `EntityStaticLevelDescriptor`
+/// (`m_fSkewAmplitude`, `m_fSkewSpeedMultiplier`, `m_fSkewAmplitudeTree`,
+/// `m_fSkewSpeedMultiplierTree` at class `166` members `36..=39`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SkewParams {
+    pub amplitude: f32,
+    pub speed: f32,
+    pub tree_amplitude: f32,
+    pub tree_speed: f32,
+}
+
+impl Default for SkewParams {
+    fn default() -> Self {
+        Self {
+            amplitude: 0.2,
+            speed: 0.6,
+            tree_amplitude: 0.2,
+            tree_speed: 0.4,
+        }
+    }
+}
+
 /// Authored `EntityStaticLevelDescriptor` record extracted from `EntityTemplate`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LevelDescriptorEntry {
     pub level_name: Option<String>,
     pub hunk_filename: Option<String>,
     pub placement_filename: Option<String>,
+    pub sky_model_name: Option<String>,
+    pub skew: SkewParams,
     pub defaults: LevelLightingDefaults,
 }
 
@@ -930,6 +954,8 @@ fn parse_entity_template_payload(data: &[u8]) -> Result<Vec<LevelDescriptorEntry
     let default_props_off = u32_le(&data[class_rec_off + 0x04..]) as usize;
 
     let mut base_defaults = LevelLightingDefaults::default();
+    let mut base_skew = SkewParams::default();
+    let mut base_sky = None;
     if default_props_off != 0 {
         apply_descriptor_props(
             data,
@@ -938,9 +964,11 @@ fn parse_entity_template_payload(data: &[u8]) -> Result<Vec<LevelDescriptorEntry
             vec4_pool_off,
             strings_off,
             &mut base_defaults,
+            &mut base_skew,
             &mut None,
             &mut None,
             &mut None,
+            &mut base_sky,
         )?;
     }
 
@@ -960,9 +988,11 @@ fn parse_entity_template_payload(data: &[u8]) -> Result<Vec<LevelDescriptorEntry
             table_end = table_end.min(prop_list_off);
             if cls == class_idx {
                 let mut defaults = base_defaults;
+                let mut skew = base_skew;
                 let mut level_name = None;
                 let mut hunk_filename = None;
                 let mut placement_filename = None;
+                let mut sky_model_name = base_sky.clone();
                 apply_descriptor_props(
                     data,
                     prop_list_off,
@@ -970,14 +1000,18 @@ fn parse_entity_template_payload(data: &[u8]) -> Result<Vec<LevelDescriptorEntry
                     vec4_pool_off,
                     strings_off,
                     &mut defaults,
+                    &mut skew,
                     &mut level_name,
                     &mut hunk_filename,
                     &mut placement_filename,
+                    &mut sky_model_name,
                 )?;
                 entries.push(LevelDescriptorEntry {
                     level_name,
                     hunk_filename,
                     placement_filename,
+                    sky_model_name,
+                    skew,
                     defaults,
                 });
             }
@@ -996,9 +1030,11 @@ fn apply_descriptor_props(
     vec4_pool_off: usize,
     strings_off: usize,
     defaults: &mut LevelLightingDefaults,
+    skew: &mut SkewParams,
     level_name: &mut Option<String>,
     hunk_filename: &mut Option<String>,
     placement_filename: &mut Option<String>,
+    sky_model_name: &mut Option<String>,
 ) -> Result<(), LightingError> {
     let hdr = data
         .get(prop_list_off..)
@@ -1038,6 +1074,15 @@ fn apply_descriptor_props(
             6 if prop_type == 11 => {
                 *placement_filename = read_pool_cstr(data, strings_off, raw_val)?;
             }
+            7 if prop_type == 17 => {
+                let hi = (raw_val >> 16) as u16;
+                if hi != 0xffff {
+                    *sky_model_name = read_pool_cstr(data, strings_off, u32::from(hi))?;
+                }
+            }
+            7 if prop_type == 11 => {
+                *sky_model_name = read_pool_cstr(data, strings_off, raw_val)?;
+            }
             23 if prop_type == 9 => {
                 if let Some(v) = read_pool_vec::<3>(data, vec3_pool_off, raw_val)? {
                     defaults.ambient_rgb = v;
@@ -1064,6 +1109,18 @@ fn apply_descriptor_props(
                 if let Some(argb) = read_pool_vec::<4>(data, vec4_pool_off, raw_val)? {
                     defaults.fog.colour_rgba = [argb[1], argb[2], argb[3], argb[0]];
                 }
+            }
+            36 if prop_type == 7 => {
+                skew.amplitude = f32::from_bits(raw_val);
+            }
+            37 if prop_type == 7 => {
+                skew.speed = f32::from_bits(raw_val);
+            }
+            38 if prop_type == 7 => {
+                skew.tree_amplitude = f32::from_bits(raw_val);
+            }
+            39 if prop_type == 7 => {
+                skew.tree_speed = f32::from_bits(raw_val);
             }
             _ => {}
         }

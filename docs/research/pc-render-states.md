@@ -161,3 +161,44 @@ Remaining questions include effect-specific fragment alpha and runtime state
 overrides and special passes outside the numbered queues above. These findings
 come from static inspection of the reference copy. In-game frame outputs have
 yet to be measured against the same camera and scene.
+
+## Verified Skybox, `_Skewing` Animated Props, and Frustum Culling (`Scooby.exe`)
+
+Additional Ghidra decompilation (REA 6.9.0 / Ghidra 12.1.4) verified the remaining
+scene-level rendering paths:
+
+- **Level skyboxes (`FUN_004c7046`, `FUN_004a6a60`, `FUN_004aa4a0`)**:
+  - `EntityStaticLevelDescriptor` (`class 166` in `pc/hunkfiles/entitytemplate.hnk`,
+    member `7`, `type 17`, high 16-bit string-pool offset) provides
+    `m_szSkyGraphicsModelName` (reflection row `0x654c28`, FNV-1a `0xb9b0c436`,
+    offset `+0x54`).
+  - `FUN_004c7046` (`ev_11b0c380...`) resolves the skybox model via `0x4a2e00`
+    and registers it at `[scene + 0x10c]` via `FUN_004a6a60` (`ev_3d3eaceb...`).
+  - `FUN_004aa4a0` (`ev_f2c0853f...`) renders `[scene + 0x10c]` **first** (before
+    draw queues `3, 12, 4, 10, 8, 9, 7, 6, 11, 5`) with identity rotation translated
+    to the camera world position (`FUN_004ba540 + 0x30`), fog disabled (`0x4b1890`),
+    depth test disabled (`0x4b16c0(dev, 0, 0)`), and depth writes disabled
+    (`0x4b16c0(dev, 1, 0)`). `sky.fxo` additionally pins `clip_pos.z = clip_pos.w * 0.999`.
+- **`_Skewing` animated props (`FUN_004dc5b9`, `FUN_0053dea3`, `FUN_0053dd5f`, `FUN_0053dfb8`)**:
+  - `FUN_004dc5b9` (`ev_89c04d08...`) reads 4 floats from `EntityStaticLevelDescriptor`
+    `+0xf0..+0xfc` (`m_fSkewAmplitude`, `m_fSkewSpeedMultiplier`,
+    `m_fSkewAmplitudeTree`, `m_fSkewSpeedMultiplierTree` — class `166` members `36..=39`,
+    defaults `0.2, 0.6, 0.2, 0.4`).
+  - `FUN_0053dd5f` (`ev_400344f1...`) looks up skeleton nodes `x_skew1..16` (type 0)
+    and `x_skewt1..16` (type 1) and assigns initial phase in `[0.0, 10.0]`.
+  - `FUN_0053dfb8` (`ev_f86427ec...`) advances `phase += speed * dt`, computes
+    `angle = sin(phase) * amplitude`, constructs the Y-lean matrix (identity with
+    row 1 = `[sin(angle), cos(angle), 0, 0]`), multiplies by each node's base local
+    matrix (`FUN_0045c370`) while preserving translation `[+0x30..+0x3c]`, and updates
+    the node pose (`0x4a3910`).
+- **Frustum & partition culling (`FUN_004a83f0`, `FUN_004a87e0`, `FUN_004a9950`, `FUN_004a9e10`, `FUN_004bcb10`)**:
+  - Spatial tree traversal (`FUN_004a9950`, `ev_016722c5...`) and descriptor `+0x40`
+    partition traversal (`FUN_004a83f0`, `ev_32d10405...`) both test world-space AABBs
+    `(center, half_extents)` against 6 camera frustum planes via `FUN_004a87e0` /
+    `FUN_004bcb10` (`center · n + d < -(|hx·nx| + |hy·ny| + |hz·nz|)` -> culled) and
+    apply per-draw squared-distance culling (`dist_sq < max_dist^2`).
+  - **Open discrepancy**: The viewer currently applies the exact 6-plane AABB frustum
+    test per GPU batch (`--no-cull` disables it); per-draw `max_dist` distance culling
+    and descriptor `+0x40` hierarchical skip-node traversal remain future optimizations,
+    and per-instance dynamic lighting evaluation still evaluates at the camera eye
+    rather than per-object world center.

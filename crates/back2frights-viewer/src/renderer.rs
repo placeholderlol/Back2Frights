@@ -30,6 +30,7 @@ use crate::{
     },
     regions::{RegionRenderOptions, RegionVisibility, build_trigger_wireframe_vertices},
     scene::{GpuVertex, LevelLoadStats, SceneBatch, SceneData, SceneProvenance, SceneTexture},
+    skewing::SkewingAnimator,
 };
 
 pub const DEFAULT_WIDTH: u32 = 1024;
@@ -45,13 +46,15 @@ const CLEAR_COLOR: wgpu::Color = wgpu::Color {
     a: 1.0,
 };
 
-/// Options controlling original PC lighting and distance fog evaluation.
+/// Options controlling original PC lighting, distance fog, and frustum culling.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct LightingOptions {
     /// Disable distance fog (`g_v4FogParams = 0`).
     pub no_fog: bool,
     /// Use preview studio hemisphere + rim lighting instead of original PC SH + 3-light shaders.
     pub studio_light: bool,
+    /// Disable 6-plane AABB frustum culling (`Scooby.exe` `0x4bcb10` / `0x4a87e0`).
+    pub no_cull: bool,
 }
 
 #[repr(C)]
@@ -105,7 +108,7 @@ struct MaterialUniforms {
     missing_texture: u32,
     shader_kind: u32,
     reflectivity: f32,
-    _padding: u32,
+    sky_follow_camera: u32,
 }
 
 fn sanitize_f32(value: f32, fallback: f32) -> f32 {
@@ -162,7 +165,7 @@ impl MaterialUniforms {
             missing_texture: u32::from(missing_texture),
             shader_kind,
             reflectivity: sanitize_f32(state.reflectivity, 0.4),
-            _padding: 0,
+            sky_follow_camera: u32::from(state.sky_follow_camera),
         }
     }
 }
@@ -540,6 +543,33 @@ impl Camera {
         Mat4::perspective_lh(FOV_DEG.to_radians(), aspect, near, far)
     }
 
+    /// Extract the 6 normalized view-frustum planes `(nx, ny, nz, d)` from `proj * view`
+    /// in left-handed D3D9 `[0, 1]` clip-Z space, matching `Scooby.exe` `0x4bcb10` / `0x4a87e0`.
+    pub fn frustum_planes(&self, width: u32, height: u32) -> [[f32; 4]; 6] {
+        let vp = self.proj_matrix(width, height) * self.view_matrix();
+        let r0 = vp.row(0);
+        let r1 = vp.row(1);
+        let r2 = vp.row(2);
+        let r3 = vp.row(3);
+        let raw = [
+            r3 + r0, // left
+            r3 - r0, // right
+            r3 + r1, // bottom
+            r3 - r1, // top
+            r2,      // near (z >= 0)
+            r3 - r2, // far (z <= w)
+        ];
+        raw.map(|p| {
+            let n = Vec3::new(p.x, p.y, p.z);
+            let len = n.length();
+            if len > 1e-8 {
+                [p.x / len, p.y / len, p.z / len, p.w / len]
+            } else {
+                [0.0, 0.0, 0.0, 1.0]
+            }
+        })
+    }
+
     fn uniforms(
         &self,
         width: u32,
@@ -684,6 +714,25 @@ fn has_free_fly_movement_key(keys: &HashSet<KeyCode>) -> bool {
     keys.iter().copied().any(is_free_fly_movement_key)
 }
 
+/// Test an axis-aligned bounding box against 6 frustum planes using the exact
+/// `Scooby.exe` `FUN_004bcb10` / `FUN_004a87e0` half-extent projection test.
+pub fn aabb_intersects_frustum(
+    center: [f32; 3],
+    half_extents: [f32; 3],
+    planes: &[[f32; 4]; 6],
+) -> bool {
+    for p in planes {
+        let dist = center[0] * p[0] + center[1] * p[1] + center[2] * p[2] + p[3];
+        let radius = half_extents[0] * p[0].abs()
+            + half_extents[1] * p[1].abs()
+            + half_extents[2] * p[2].abs();
+        if dist < -radius {
+            return false;
+        }
+    }
+    true
+}
+
 struct GpuBatch {
     vertex_buffer: wgpu::Buffer,
     index_buffer: wgpu::Buffer,
@@ -691,6 +740,8 @@ struct GpuBatch {
     pipeline: PipelineKey,
     material_binding: usize,
     center: Vec3,
+    half_extents: Vec3,
+    skip_frustum_cull: bool,
     region_index: Option<usize>,
 }
 
@@ -1112,13 +1163,12 @@ impl GpuRenderer {
                 });
 
                 let queue = draw_queues.entry(state.render_order).or_default();
-                let center = if pipeline.blend.is_none() {
+                let (center, half_extents) = batch_bounds(batch);
+                if pipeline.blend.is_none() {
                     queue.solid.push(idx);
-                    Vec3::ZERO
                 } else {
                     queue.transparent.push((idx, 0.0));
-                    batch_center(batch)
-                };
+                }
 
                 GpuBatch {
                     vertex_buffer,
@@ -1127,6 +1177,9 @@ impl GpuRenderer {
                     pipeline,
                     material_binding,
                     center,
+                    half_extents,
+                    skip_frustum_cull: state.sky_follow_camera
+                        || state.shader == ShaderTechnique::Sky,
                     region_index: batch.region_index,
                 }
             })
@@ -1201,9 +1254,9 @@ impl GpuRenderer {
             if !bytes.is_empty() && bytes.len() as u64 <= gpu_batch.vertex_buffer.size() {
                 self.queue.write_buffer(&gpu_batch.vertex_buffer, 0, bytes);
             }
-            if gpu_batch.pipeline.blend.is_some() {
-                gpu_batch.center = batch_center(scene_batch);
-            }
+            let (center, half_extents) = batch_bounds(scene_batch);
+            gpu_batch.center = center;
+            gpu_batch.half_extents = half_extents;
         }
     }
 
@@ -1241,6 +1294,8 @@ impl GpuRenderer {
             scene_lighting,
             lighting_options,
         );
+        let frustum_planes =
+            (!lighting_options.no_cull).then(|| camera.frustum_planes(width, height));
         self.encode_pass(
             encoder,
             color_view,
@@ -1248,9 +1303,11 @@ impl GpuRenderer {
             &uniforms,
             visibility,
             show_triggers,
+            frustum_planes.as_ref(),
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn encode_pass(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -1259,6 +1316,7 @@ impl GpuRenderer {
         uniforms: &FrameUniforms,
         visibility: &RegionVisibility,
         show_triggers: bool,
+        frustum_planes: Option<&[[f32; 4]; 6]>,
     ) {
         self.queue
             .write_buffer(&self.frame_uniform_buffer, 0, bytemuck::bytes_of(uniforms));
@@ -1300,6 +1358,16 @@ impl GpuRenderer {
             if !visibility.is_batch_visible(batch.region_index) {
                 continue;
             }
+            if let Some(planes) = frustum_planes
+                && !batch.skip_frustum_cull
+                && !aabb_intersects_frustum(
+                    batch.center.to_array(),
+                    batch.half_extents.to_array(),
+                    planes,
+                )
+            {
+                continue;
+            }
             if current_pipeline != Some(batch.pipeline) {
                 pass.set_pipeline(&self.pipelines[&batch.pipeline]);
                 current_pipeline = Some(batch.pipeline);
@@ -1322,18 +1390,20 @@ impl GpuRenderer {
     }
 }
 
-fn batch_center(batch: &SceneBatch) -> Vec3 {
+fn batch_bounds(batch: &SceneBatch) -> (Vec3, Vec3) {
     let mut positions = batch.indices.iter().filter_map(|&index| {
         let position = Vec3::from_array(batch.vertices.get(index as usize)?.position);
         position.is_finite().then_some(position)
     });
     let Some(first) = positions.next() else {
-        return Vec3::ZERO;
+        return (Vec3::ZERO, Vec3::ZERO);
     };
     let (min, max) = positions.fold((first, first), |(min, max), position| {
         (min.min(position), max.max(position))
     });
-    min * 0.5 + max * 0.5
+    let center = (min + max) * 0.5;
+    let half_extents = (max - min) * 0.5;
+    (center, half_extents)
 }
 
 fn make_sampler(device: &wgpu::Device, settings: SamplerSettings) -> wgpu::Sampler {
@@ -1709,6 +1779,7 @@ pub struct WindowOptions {
     pub level_stats: Option<LevelLoadStats>,
     pub time_sec: f32,
     pub animation: Option<AnimatedModel>,
+    pub skewing: Option<SkewingAnimator>,
     pub regions: RegionRenderOptions,
     pub lighting: LightingOptions,
 }
@@ -1727,6 +1798,9 @@ pub fn run_window_with_render_options(
         && anim.active_clip().is_some()
     {
         anim.apply_to_scene(&mut scene)?;
+    }
+    if let Some(skewing) = &options.skewing {
+        skewing.apply_at_time(&mut scene, options.time_sec);
     }
 
     let event_loop = EventLoop::new()?;
@@ -1927,6 +2001,7 @@ struct ViewerApp<'options> {
     diagnostic_mode: DiagnosticMode,
     elapsed_time: f32,
     animation: Option<AnimatedModel>,
+    skewing: Option<SkewingAnimator>,
     region_visibility: RegionVisibility,
     show_triggers: bool,
     lighting: LightingOptions,
@@ -1971,6 +2046,7 @@ impl<'options> ViewerApp<'options> {
                 0.0
             },
             animation: options.animation.clone(),
+            skewing: options.skewing.clone(),
             region_visibility,
             show_triggers: options.regions.show_triggers,
             lighting: options.lighting,
@@ -2123,6 +2199,12 @@ impl<'options> ViewerApp<'options> {
             state
                 .renderer
                 .update_vertices(&self.scene, anim.animated_scene_batches());
+        }
+        if let Some(skewing) = &self.skewing {
+            skewing.apply_at_time(&mut self.scene, self.elapsed_time);
+            state
+                .renderer
+                .update_vertices(&self.scene, skewing.dirty_batches());
         }
 
         let output = match state.surface.get_current_texture() {
@@ -2757,5 +2839,39 @@ mod tests {
         assert!((cam.yaw_deg()).abs() < 1e-5);
         assert!((cam.pitch_deg()).abs() < 1e-5);
         assert!((cam.fly_speed() - 8.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn frustum_culling_rejects_outside_and_accepts_visible_aabbs() {
+        let scene = dummy_scene();
+        let cam = Camera::from_options(
+            &scene,
+            &CameraOptions {
+                mode: CameraMode::FreeFly,
+                yaw_deg: 0.0,
+                pitch_deg: 0.0,
+                eye: Some([0.0, 0.0, 0.0]),
+                move_speed: None,
+            },
+        );
+        let planes = cam.frustum_planes(1024, 768);
+        // Box directly ahead along +Z is visible.
+        assert!(aabb_intersects_frustum(
+            [0.0, 0.0, 10.0],
+            [1.0, 1.0, 1.0],
+            &planes
+        ));
+        // Box directly behind camera (-Z) is culled.
+        assert!(!aabb_intersects_frustum(
+            [0.0, 0.0, -10.0],
+            [1.0, 1.0, 1.0],
+            &planes
+        ));
+        // Box far to the right outside the horizontal FOV is culled.
+        assert!(!aabb_intersects_frustum(
+            [500.0, 0.0, 10.0],
+            [1.0, 1.0, 1.0],
+            &planes
+        ));
     }
 }

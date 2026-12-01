@@ -9,6 +9,7 @@ mod pc_material;
 pub mod regions;
 pub mod renderer;
 pub mod scene;
+pub mod skewing;
 
 use std::io;
 

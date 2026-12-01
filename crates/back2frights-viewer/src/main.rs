@@ -193,6 +193,10 @@ struct Cli {
     #[arg(long)]
     diagnostics: bool,
 
+    /// Disable 6-plane AABB frustum culling
+    #[arg(long)]
+    no_cull: bool,
+
     /// Disable original PC distance fog
     #[arg(long)]
     no_fog: bool,
@@ -415,6 +419,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         materials,
         provenance,
         mut animation,
+        skewing,
         ..
     } = render_data;
     let region_options = RegionRenderOptions {
@@ -467,7 +472,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let lighting_options = LightingOptions {
         no_fog: cli.no_fog,
         studio_light: cli.studio_light,
+        no_cull: cli.no_cull,
     };
+
+    if let Some(skewing) = &skewing {
+        skewing.apply_at_time(&mut scene, cli.time);
+    }
 
     if let Some(screenshot_path) = cli.screenshot {
         let started = cli.diagnostics.then(Instant::now);
@@ -547,6 +557,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 level_stats,
                 time_sec: cli.time,
                 animation,
+                skewing,
                 regions: region_options,
                 lighting: lighting_options,
             },

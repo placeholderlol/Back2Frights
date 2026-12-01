@@ -6,8 +6,8 @@ use std::{
 use back2frights_packfile::{
     Packfile,
     assets::{
-        CollisionWorld, EntityPlacement, HunkFile, LevelLightingDefaults, ManifestChain, Model,
-        RegionGraph, SceneLighting, Texture2d, TextureFormat,
+        CollisionWorld, EntityPlacement, HunkFile, LevelDescriptorEntry, LevelLightingDefaults,
+        ManifestChain, Model, RegionGraph, SceneLighting, SkewParams, Texture2d, TextureFormat,
     },
     packfile_name_hash,
 };
@@ -17,9 +17,13 @@ use glam::{Mat3, Mat4, Vec3, Vec4};
 use crate::{
     ViewerError,
     animation::{AnimatedBatchBinding, AnimatedModel},
-    material::MaterialSettings,
+    material::{DepthTest, MaterialSettings, ShaderTechnique},
     pc_material::PcDrawState,
     regions::resolve_explicit_region_indices,
+    skewing::{
+        SkewDrawSlice, SkewingAnimator, SkewingModelInstance, compute_bind_worlds,
+        detect_skew_nodes,
+    },
 };
 
 const MAX_HUNK_BYTES: usize = 128 * 1024 * 1024;
@@ -198,6 +202,7 @@ pub struct SceneRenderData {
     pub materials: MaterialSettings,
     pub provenance: SceneProvenance,
     pub animation: Option<AnimatedModel>,
+    pub skewing: Option<SkewingAnimator>,
     batch_bindings: Vec<AnimatedBatchBinding>,
 }
 
@@ -492,14 +497,14 @@ impl SceneData {
             }
         }
 
-        let level_defaults = load_level_lighting_defaults(&mut archive, &scene_name);
+        let level_descriptor = load_level_descriptor(&mut archive, &scene_name);
         let refs: Vec<&[u8]> = buffers.iter().map(Vec::as_slice).collect();
         Self::build_level_hunks_with_lighting(
             &refs,
             &aliases,
             scene_name,
             use_pc_states,
-            level_defaults,
+            level_descriptor,
         )
     }
 
@@ -518,7 +523,7 @@ impl SceneData {
         aliases: &[(String, String)],
         scene_name: String,
         use_pc_states: bool,
-        level_defaults: Option<LevelLightingDefaults>,
+        level_descriptor: Option<LevelDescriptorEntry>,
     ) -> Result<(Self, LevelLoadStats, SceneRenderData), ViewerError> {
         let mut textures = Vec::new();
         let mut texture_map: HashMap<String, usize> = HashMap::new();
@@ -578,6 +583,14 @@ impl SceneData {
             ..LevelLoadStats::default()
         };
 
+        let level_defaults = level_descriptor.as_ref().map(|d| d.defaults);
+        let skew_params = level_descriptor
+            .as_ref()
+            .map(|d| d.skew)
+            .unwrap_or_default();
+        let sky_model_name = level_descriptor
+            .as_ref()
+            .and_then(|d| d.sky_model_name.as_deref());
         let mut scene_lighting = SceneLighting {
             defaults: level_defaults.unwrap_or_default(),
             directional_zones: Vec::new(),
@@ -664,13 +677,28 @@ impl SceneData {
             return Err(ViewerError::NoRenderableLevel);
         }
 
+        // Load level skybox from EntityStaticLevelDescriptor::m_szSkyGraphicsModelName
+        // (Scooby.exe FUN_004c7046 -> FUN_004a6a60 -> FUN_004aa4a0).
+        let mut skybox_instance_index = None;
+        if let Some(sky_stem) = sky_model_name
+            && let Some(&sky_idx) = model_map.get(&sky_stem.to_ascii_lowercase())
+            && !models[sky_idx].1.draws().is_empty()
+        {
+            skybox_instance_index = Some(instances.len());
+            instances.push(ModelInstance::identity(&models[sky_idx].1));
+            instance_regions.push(None);
+            used_model_indices.insert(sky_idx);
+        }
+
         stats.unique_models_used = used_model_indices.len();
         stats.regions_loaded = loaded_regions.len();
         let mut missing_textures = HashSet::new();
-        let (mut scene, materials) = Self::build_model_instances_with_regions(
+        let (mut scene, materials) = Self::build_model_instances_with_options(
             scene_name,
             &instances,
             Some(&instance_regions),
+            skybox_instance_index,
+            skew_params,
             textures,
             &texture_map,
             &mut missing_textures,
@@ -783,19 +811,55 @@ impl SceneData {
         missing_textures: &mut HashSet<String>,
         use_pc_states: bool,
     ) -> Result<(Self, SceneRenderData), ViewerError> {
+        Self::build_model_instances_with_options(
+            scene_name,
+            instances,
+            instance_regions,
+            None,
+            SkewParams::default(),
+            textures,
+            texture_map,
+            missing_textures,
+            use_pc_states,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_model_instances_with_options(
+        scene_name: String,
+        instances: &[ModelInstance<'_>],
+        instance_regions: Option<&[Option<usize>]>,
+        skybox_instance_index: Option<usize>,
+        skew_params: SkewParams,
+        textures: Vec<SceneTexture>,
+        texture_map: &HashMap<String, usize>,
+        missing_textures: &mut HashSet<String>,
+        use_pc_states: bool,
+    ) -> Result<(Self, SceneRenderData), ViewerError> {
         let mut batches: Vec<SceneBatch> = Vec::new();
         let mut batch_lookup = HashMap::new();
         let mut render_data = SceneRenderData::default();
+        let mut skewing_animator = SkewingAnimator::default();
         let mut scene_missing_textures = Vec::new();
         let mut bounds_min = [f32::INFINITY; 3];
         let mut bounds_max = [f32::NEG_INFINITY; 3];
         let mut vertex_count = 0usize;
 
         for (instance_index, instance) in instances.iter().enumerate() {
+            let is_skybox = skybox_instance_index == Some(instance_index);
             let region_index = instance_regions
                 .and_then(|regions| regions.get(instance_index).copied())
                 .flatten();
             let xform = InstanceTransform::from_row_major(&instance.world_transform);
+
+            let mut skew_state = if !is_skybox {
+                detect_skew_nodes(instance.model).map(|(parents, base_locals, skew_nodes)| {
+                    let bind_worlds = compute_bind_worlds(&parents, &base_locals);
+                    (parents, base_locals, skew_nodes, bind_worlds, Vec::new())
+                })
+            } else {
+                None
+            };
 
             for (draw_idx, draw) in instance.model.draws().iter().enumerate() {
                 for (batch_idx, batch) in draw.batches.iter().enumerate() {
@@ -868,8 +932,10 @@ impl SceneData {
                         diffuse_color[2].to_bits(),
                         diffuse_color[3].to_bits(),
                     ];
-                    // Blended geometry needs local bounds so submission can sort it by depth.
-                    let can_merge = pc_state.is_none_or(|state| state.queue.writes_opaque_color());
+                    // Blended, skybox, and skewing geometry need isolated batches.
+                    let can_merge = !is_skybox
+                        && skew_state.is_none()
+                        && pc_state.is_none_or(|state| state.queue.writes_opaque_color());
                     let missing_stem = if use_pc_states && texture_index.is_none() {
                         texture_stem
                     } else {
@@ -893,10 +959,27 @@ impl SceneData {
                             batch_lookup.insert(merge_key, idx);
                         }
                         if let Some(state) = pc_state {
-                            render_data
-                                .materials
-                                .batch_overrides
-                                .insert(idx, state.material_state());
+                            let mut mat_state = state.material_state();
+                            if is_skybox {
+                                mat_state.sky_follow_camera = true;
+                                mat_state.shader = ShaderTechnique::Sky;
+                                mat_state.render_order = -100;
+                                mat_state.depth_test = DepthTest::Always;
+                                mat_state.depth_write = Some(false);
+                            }
+                            render_data.materials.batch_overrides.insert(idx, mat_state);
+                        } else if is_skybox {
+                            render_data.materials.batch_overrides.insert(
+                                idx,
+                                crate::material::MaterialState {
+                                    sky_follow_camera: true,
+                                    shader: ShaderTechnique::Sky,
+                                    render_order: -100,
+                                    depth_test: DepthTest::Always,
+                                    depth_write: Some(false),
+                                    ..Default::default()
+                                },
+                            );
                         }
                         batches.push(SceneBatch {
                             draw_name: draw.name.to_owned(),
@@ -912,13 +995,36 @@ impl SceneData {
                         }
                         idx
                     });
+                    let vertex_start = batches[target_idx].vertices.len();
+                    let mut dummy_min = [f32::INFINITY; 3];
+                    let mut dummy_max = [f32::NEG_INFINITY; 3];
                     append_geometry(
                         &mut batches[target_idx],
                         &decoded,
                         &xform,
-                        &mut bounds_min,
-                        &mut bounds_max,
+                        if is_skybox {
+                            &mut dummy_min
+                        } else {
+                            &mut bounds_min
+                        },
+                        if is_skybox {
+                            &mut dummy_max
+                        } else {
+                            &mut bounds_max
+                        },
                     );
+                    if let Some((_, _, _, ref bind_worlds, ref mut slices)) = skew_state
+                        && let Some(node_index) = instance.model.draw_node_index(draw_idx)
+                        && node_index < bind_worlds.len()
+                    {
+                        slices.push(SkewDrawSlice {
+                            scene_batch_index: target_idx,
+                            vertex_start,
+                            node_index,
+                            inv_bind_world: bind_worlds[node_index].inverse(),
+                            base_vertices: batches[target_idx].vertices[vertex_start..].to_vec(),
+                        });
+                    }
                     if instances.len() == 1 {
                         render_data.batch_bindings.push(AnimatedBatchBinding {
                             draw_index: draw_idx,
@@ -944,6 +1050,21 @@ impl SceneData {
                     vertex_count += decoded.len();
                 }
             }
+            if let Some((parents, base_locals, skew_nodes, _, slices)) = skew_state
+                && !slices.is_empty()
+            {
+                skewing_animator.push_instance(SkewingModelInstance {
+                    parents,
+                    base_locals,
+                    skew_nodes,
+                    slices,
+                    params: skew_params,
+                });
+            }
+        }
+
+        if !skewing_animator.is_empty() {
+            render_data.skewing = Some(skewing_animator);
         }
 
         if vertex_count == 0 || batches.is_empty() {
@@ -1389,10 +1510,10 @@ fn select_model<'a>(
     }
 }
 
-fn load_level_lighting_defaults(
+fn load_level_descriptor(
     pack: &mut Packfile<std::fs::File>,
     level_name: &str,
-) -> Option<LevelLightingDefaults> {
+) -> Option<LevelDescriptorEntry> {
     let hash = packfile_name_hash(b"pc/hunkfiles/entitytemplate.hnk");
     let entry = pack.entry_by_hash(hash).ok()?;
     let bytes = pack.read_entry(entry.index, MAX_HUNK_BYTES).ok()?;
@@ -1402,10 +1523,10 @@ fn load_level_lighting_defaults(
             continue;
         };
         if resource.class == b"EntityTemplate"
-            && let Ok(Some(defaults)) =
-                LevelLightingDefaults::from_entity_template(&resource, level_name)
+            && let Ok(entries) = LevelLightingDefaults::parse_entity_template_entries(&resource)
+            && let Some(found) = entries.into_iter().find(|e| e.matches_level(level_name))
         {
-            return Some(defaults);
+            return Some(found);
         }
     }
     None
