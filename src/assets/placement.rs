@@ -141,12 +141,27 @@ impl<'a> EntityRecord<'a> {
     /// `"Parts"` (case-insensitive, since `EntityDestructible` lists `*Parts.scene`
     /// before the intact model), falling back to the first stem.
     pub fn primary_model_stem(&self) -> Option<&'a str> {
-        let stems = self.model_stems();
+        prefer_intact_stem(self.model_stems())
+    }
+
+    /// Return all referenced `ClankBodyTemplate` stems in property traversal order.
+    ///
+    /// Matches `StringPair(Some(a), Some(b))` where one side equals `"ClankBodyTemplate"`
+    /// (case-insensitive) and the other ends with `.scenecol` or `.scene` (case-insensitive),
+    /// as well as `String(Some(s))` ending with `.scenecol` (case-insensitive).
+    /// Optional `models|` prefixes and `.scenecol`/`.scene` suffixes are stripped.
+    pub fn clank_body_stems(&self) -> Vec<&'a str> {
+        let mut stems = Vec::new();
+        collect_clank_body_stems(&self.properties, &mut stems);
         stems
-            .iter()
-            .copied()
-            .find(|stem| !has_suffix_ignore_ascii_case(stem, "Parts"))
-            .or_else(|| stems.into_iter().next())
+    }
+
+    /// Return the primary `ClankBodyTemplate` stem for this entity.
+    ///
+    /// Prefers the first stem in [`Self::clank_body_stems`] that does not end with
+    /// `"Parts"` (case-insensitive), falling back to the first stem.
+    pub fn primary_clank_body_stem(&self) -> Option<&'a str> {
+        prefer_intact_stem(self.clank_body_stems())
     }
 
     /// Return all non-empty `PropertyValue::String(Some(s))` values on this entity.
@@ -634,36 +649,83 @@ fn find_transform(properties: &[EntityProperty<'_>]) -> Option<[f32; 16]> {
     None
 }
 
-fn collect_model_stems<'a>(properties: &[EntityProperty<'a>], out: &mut Vec<&'a str>) {
+fn prefer_intact_stem(stems: Vec<&str>) -> Option<&str> {
+    stems
+        .iter()
+        .copied()
+        .find(|stem| !has_suffix_ignore_ascii_case(stem, "Parts"))
+        .or_else(|| stems.into_iter().next())
+}
+
+fn collect_keyed_stems<'a>(
+    properties: &[EntityProperty<'a>],
+    pair_key: &str,
+    extract_pair: fn(&str) -> Option<&str>,
+    extract_str: fn(&str) -> Option<&str>,
+    out: &mut Vec<&'a str>,
+) {
     for prop in properties {
         match &prop.value {
             PropertyValue::StringPair(Some(a), Some(b)) => {
-                if a.eq_ignore_ascii_case("Model")
-                    && let Some(stem) = extract_scene_stem(b)
+                if a.eq_ignore_ascii_case(pair_key)
+                    && let Some(stem) = extract_pair(b)
                 {
                     out.push(stem);
-                } else if b.eq_ignore_ascii_case("Model")
-                    && let Some(stem) = extract_scene_stem(a)
+                } else if b.eq_ignore_ascii_case(pair_key)
+                    && let Some(stem) = extract_pair(a)
                 {
                     out.push(stem);
                 }
             }
             PropertyValue::String(Some(s)) => {
-                if let Some(stem) = extract_scene_stem(s) {
+                if let Some(stem) = extract_str(s) {
                     out.push(stem);
                 }
             }
             PropertyValue::SubProperties { properties, .. } => {
-                collect_model_stems(properties, out);
+                collect_keyed_stems(properties, pair_key, extract_pair, extract_str, out);
             }
             _ => {}
         }
     }
 }
 
+fn collect_model_stems<'a>(properties: &[EntityProperty<'a>], out: &mut Vec<&'a str>) {
+    collect_keyed_stems(
+        properties,
+        "Model",
+        extract_scene_stem,
+        extract_scene_stem,
+        out,
+    );
+}
+
+fn collect_clank_body_stems<'a>(properties: &[EntityProperty<'a>], out: &mut Vec<&'a str>) {
+    collect_keyed_stems(
+        properties,
+        "ClankBodyTemplate",
+        extract_clank_pair_stem,
+        extract_scenecol_stem,
+        out,
+    );
+}
+
+fn strip_models_prefix(value: &str) -> &str {
+    strip_prefix_ignore_ascii_case(value, "models|").unwrap_or(value)
+}
+
 fn extract_scene_stem(value: &str) -> Option<&str> {
     let without_ext = strip_suffix_ignore_ascii_case(value, ".scene")?;
-    Some(strip_prefix_ignore_ascii_case(without_ext, "models|").unwrap_or(without_ext))
+    Some(strip_models_prefix(without_ext))
+}
+
+fn extract_scenecol_stem(value: &str) -> Option<&str> {
+    let without_ext = strip_suffix_ignore_ascii_case(value, ".scenecol")?;
+    Some(strip_models_prefix(without_ext))
+}
+
+fn extract_clank_pair_stem(value: &str) -> Option<&str> {
+    extract_scenecol_stem(value).or_else(|| extract_scene_stem(value))
 }
 
 fn collect_strings<'a>(properties: &[EntityProperty<'a>], out: &mut Vec<&'a str>) {

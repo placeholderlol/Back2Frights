@@ -3,13 +3,14 @@
 use std::{path::PathBuf, time::Instant};
 
 use back2frights_viewer::{
-    CameraMode, CameraOptions, DEFAULT_HEIGHT, DEFAULT_PITCH_DEG, DEFAULT_WIDTH, DEFAULT_YAW_DEG,
-    HunkSelector, LevelLoadOptions, SceneData, SceneSource, list_sources_from_packfile,
+    CameraMode, CameraOptions, CollisionRenderMode, DEFAULT_HEIGHT, DEFAULT_PITCH_DEG,
+    DEFAULT_WIDTH, DEFAULT_YAW_DEG, HunkSelector, LevelLoadOptions, SceneData, SceneSource,
+    list_sources_from_packfile,
     material::DiagnosticMode,
     regions::{RegionRenderOptions, RegionVisibility},
     renderer::{
         Camera, LightingOptions, OrbitOptions, SceneCounts, WindowOptions,
-        print_center_inspection_with_regions, render_offscreen_with_lighting_options,
+        print_center_inspection_with_regions, render_offscreen_with_all_options,
         run_window_with_render_options,
     },
     scene::SceneRenderData,
@@ -21,6 +22,7 @@ use clap::{ArgGroup, Parser, ValueEnum};
 enum CliCameraMode {
     Orbit,
     Fly,
+    Walk,
 }
 
 impl From<CliCameraMode> for CameraMode {
@@ -28,6 +30,7 @@ impl From<CliCameraMode> for CameraMode {
         match mode {
             CliCameraMode::Orbit => Self::Orbit,
             CliCameraMode::Fly => Self::FreeFly,
+            CliCameraMode::Walk => Self::Walk,
         }
     }
 }
@@ -157,9 +160,21 @@ struct Cli {
     #[arg(long, default_value_t = DEFAULT_HEIGHT)]
     height: u32,
 
-    /// Camera mode (`orbit` or `fly`)
+    /// Camera mode (`orbit`, `fly`, or `walk`)
     #[arg(long, value_enum)]
     camera: Option<CliCameraMode>,
+
+    /// Start in grounded collision-swept walk mode (shorthand for `--camera walk`)
+    #[arg(long, conflicts_with = "camera")]
+    walk: bool,
+
+    /// Render `ClankBodyTemplate` collision geometry as a translucent overlay with wireframes
+    #[arg(long, conflicts_with = "collision_only")]
+    collision: bool,
+
+    /// Render only `ClankBodyTemplate` collision geometry (hide visual meshes)
+    #[arg(long, conflicts_with = "collision")]
+    collision_only: bool,
 
     /// Initial free-fly eye position as `X,Y,Z` (implies `fly` mode unless `--camera` is set)
     #[arg(long, allow_hyphen_values = true, value_parser = parse_vec3)]
@@ -228,14 +243,17 @@ struct Cli {
 
 impl Cli {
     fn camera_settings(&self) -> (CameraOptions, OrbitOptions) {
-        let mode = self
-            .camera
-            .map(CameraMode::from)
-            .unwrap_or(if self.eye.is_some() {
-                CameraMode::FreeFly
-            } else {
-                CameraMode::Orbit
-            });
+        let mode = if self.walk {
+            CameraMode::Walk
+        } else {
+            self.camera
+                .map(CameraMode::from)
+                .unwrap_or(if self.eye.is_some() {
+                    CameraMode::FreeFly
+                } else {
+                    CameraMode::Orbit
+                })
+        };
         let camera = CameraOptions {
             mode,
             yaw_deg: self.yaw,
@@ -483,9 +501,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         skewing.apply_at_time(&mut scene, cli.time);
     }
 
+    let collision_mode = if cli.collision_only {
+        CollisionRenderMode::Only
+    } else if cli.collision {
+        CollisionRenderMode::Overlay
+    } else {
+        CollisionRenderMode::Off
+    };
+
     if let Some(screenshot_path) = cli.screenshot {
         let started = cli.diagnostics.then(Instant::now);
-        let (rgba, stats) = render_offscreen_with_lighting_options(
+        let (rgba, stats) = render_offscreen_with_all_options(
             &scene,
             cli.width,
             cli.height,
@@ -495,6 +521,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             cli.time,
             &region_options,
             lighting_options,
+            collision_mode,
         )?;
         if let Some(started) = started {
             let SceneCounts {
@@ -564,6 +591,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 skewing,
                 regions: region_options,
                 lighting: lighting_options,
+                collision_mode,
                 no_vsync: cli.no_vsync,
             },
         )?;

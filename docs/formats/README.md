@@ -8,6 +8,8 @@ Label inferred fields and open questions. Include the observations that support 
 
 - [PC .files manifests](pc-hunk-manifest.md)
 - [PC .hnk containers](pc-hunk.md)
+- [PC ClankBodyTemplate collision](pc-collision.md)
 - [PC EntityPlacement](pc-entity-placement.md)
+- [PC Level regions and area triggers](pc-regions.md)
 - [PC RenderTextureSet](pc-texture.md)
 - [PC RenderModelTemplate and embedded clip directory](pc-model.md)

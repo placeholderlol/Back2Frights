@@ -3,9 +3,9 @@ use std::{collections::BTreeMap, error::Error, io};
 use back2frights_packfile::{
     Packfile,
     assets::{
-        AnimationClips, EntityPlacement, HunkFile, Manifest, MeshBuffers, Model, PlaybackMode,
-        RegionController, RegionGraph, Texture2d, evaluate_skeleton_pose, parse_animation_clip,
-        skin_batch_vertices,
+        AnimationClips, ClankBody, ClankChunkVersion, EntityPlacement, HunkFile, Manifest,
+        MeshBuffers, Model, PlaybackMode, RegionController, RegionGraph, Texture2d,
+        evaluate_skeleton_pose, parse_animation_clip, skin_batch_vertices,
     },
 };
 
@@ -42,6 +42,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut level_regions = 0;
     let mut level_triggers = 0;
     let mut trigger_region_links = 0;
+    let mut clank_bodies_043100 = 0;
+    let mut clank_bodies_044100 = 0;
+    let mut clank_shapes = 0;
+    let mut clank_vertices = 0;
+    let mut clank_triangles = 0;
     for entry in entries {
         let bytes = pack.read_entry(entry.index, 32 * 1024 * 1024)?;
         let format = match bytes.as_slice() {
@@ -202,6 +207,40 @@ fn main() -> Result<(), Box<dyn Error>> {
                                 let _ctrl = RegionController::new(graph);
                             }
                         }
+                        b"ClankBodyTemplate" => {
+                            let body = ClankBody::parse(&resource).map_err(|error| {
+                                let name = String::from_utf8_lossy(resource.name);
+                                io::Error::other(format!("entry {} {name}: {error}", entry.index))
+                            })?;
+                            match body.version {
+                                ClankChunkVersion::V043100 => clank_bodies_043100 += 1,
+                                ClankChunkVersion::V044100 => clank_bodies_044100 += 1,
+                            }
+                            clank_shapes += body.shapes.len();
+                            for shape in &body.shapes {
+                                clank_vertices += shape.vertices.len();
+                                clank_triangles += shape.indices.len();
+                                for v in &shape.vertices {
+                                    if !v.iter().all(|c| c.is_finite()) {
+                                        return Err(io::Error::other(format!(
+                                            "entry {} {}: non-finite collision vertex",
+                                            entry.index, body.name
+                                        ))
+                                        .into());
+                                    }
+                                    for (axis, &coord) in v.iter().enumerate() {
+                                        let delta = (coord - shape.aabb_center[axis]).abs();
+                                        if delta > shape.aabb_half_extents[axis] + 0.05 {
+                                            return Err(io::Error::other(format!(
+                                                "entry {} {}: vertex outside shape AABB",
+                                                entry.index, body.name
+                                            ))
+                                            .into());
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         _ => (),
                     }
                 }
@@ -266,5 +305,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("level regions\t{level_regions}");
     println!("level triggers\t{level_triggers}");
     println!("trigger-region links\t{trigger_region_links}");
+    println!(
+        "clank bodies\t{}\t(0x043100: {clank_bodies_043100}, 0x044100: {clank_bodies_044100})",
+        clank_bodies_043100 + clank_bodies_044100
+    );
+    println!("clank shapes\t{clank_shapes}");
+    println!("clank vertices\t{clank_vertices}");
+    println!("clank triangles\t{clank_triangles}");
     Ok(())
 }

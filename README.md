@@ -5,7 +5,7 @@
 ![Rust](https://img.shields.io/badge/Rust-native-orange?logo=rust)
 ![wgpu](https://img.shields.io/badge/Renderer-wgpu%20%2F%20Vulkan-blue)
 ![Packfile](https://img.shields.io/badge/Packfile%20Audit-1%2C603%20%2F%201%2C603-brightgreen)
-![Tests](https://img.shields.io/badge/Workspace%20Tests-79%20passing-brightgreen)
+![Tests](https://img.shields.io/badge/Workspace%20Tests-84%20passing-brightgreen)
 ![License](https://img.shields.io/badge/License-GPL--3.0--or--later-lightgrey)
 
 <p align="center">
@@ -20,7 +20,7 @@ Back2Frights is a clean-room reimplementation aimed at running *Scooby-Doo! Firs
 
 ## How Far In Are We?
 
-Back2Frights has completed its **core classic 3D renderer and shader pipeline**—including multi-region level assembly, decoded PC `.fxo` techniques, original L2 spherical harmonics + 3-dynamic-light lighting, view-Z distance fog, camera-following skyboxes, `_Skewing` animated props, skeletal animation playback, trigger-driven region visibility, and 6-plane frustum culling—and is now closing out remaining world systems (`ClankBodyTemplate` collision) before gameplay, audio, and scripting.
+Back2Frights has completed its **core classic 3D renderer, shader pipeline, and world systems**—including multi-region level assembly, decoded PC `.fxo` techniques, original L2 spherical harmonics + 3-dynamic-light lighting, view-Z distance fog, camera-following skyboxes, `_Skewing` animated props, skeletal animation playback, trigger-driven region visibility, 6-plane frustum culling, and `ClankBodyTemplate` collision & grounded walk physics—and is now moving into **Phase 4: Audio, Scripts & Gameplay**.
 
 ### Engine Milestone Progress
 
@@ -28,8 +28,8 @@ Back2Frights has completed its **core classic 3D renderer and shader pipeline**�
 | :--- | :---: | :---: | :--- |
 | **1. Archive & Asset Pipeline** | ✅ Done | `██████████` 100% | `Packfile.dat` reader, FNV-1a lookup, `.files` chains, `.hnk` containers, RGBA8 texture decoding, `RenderModelTemplate`, `EntityPlacement`, `EntityTemplate` |
 | **2. Classic 3D Renderer & Shaders** | ✅ Done | `█████████░` 95% | Native `wgpu` Vulkan viewer, PC draw queues/blend/cull states, all 13 `.fxo` effects decoded, L2 SH + 3 dynamic lights, view-Z fog, skyboxes, `_Skewing` animated props, 6-plane frustum culling *(side-by-side frame parity & Windows build pending)* |
-| **3. World Systems** | 🚧 Active | `████████░░` 80% | Skeletal animation (`18,233` clips), region visibility triggers (`32` levels / `418` triggers), and level lighting/fog integrated; `ClankBodyTemplate` collision WIP on `feat/clank-collision` |
-| **4. Audio, Scripts & Gameplay** | 📋 Next | `░░░░░░░░░░` 0% | `SqueakSample`/`SqueakStream` audio, `LiteScript`, `NavNetwork`, UI/fonts, player controls, saves, and Windows build verification |
+| **3. World Systems** | ✅ Done | `██████████` 100% | Skeletal animation (`18,233` clips), region visibility triggers (`32` levels / `418` triggers), level lighting/fog, and `ClankBodyTemplate` collision (`2,553` bodies / `35,273` shapes / grounded walk physics) |
+| **4. Audio, Scripts & Gameplay** | 🚧 Next | `░░░░░░░░░░` 0% | `SqueakSample`/`SqueakStream` audio, `LiteScript`, `NavNetwork`, UI/fonts, player controls, saves, and Windows build verification |
 | **5. Enhanced Graphics (PBR / RT)** | 📋 Planned | `░░░░░░░░░░` 0% | Out of scope until classic renderer parity is established |
 | **6. Modding & 3D Level Editor** | 📋 Planned | `░░░░░░░░░░` 0% | Rhai scripting API, mod loading workflow, and integrated 3D level & campaign editor |
 
@@ -51,7 +51,7 @@ flowchart LR
 
     TEX & MDL & ENT & FXO --> VIEW["Classic wgpu Vulkan Renderer<br/>SH Lights · Fog · Sky · Skew · Culling"]:::done
 
-    HNK --> COL["Clank Collision<br/>& Physics"]:::wip
+    HNK --> COL["Clank Collision<br/>2,553 bodies · 538k tris"]:::done
 
     VIEW & COL --> PLAY["Playable Classic Runtime<br/>Audio · Scripts · Input · Saves"]:::planned
     PLAY --> ENH["Enhanced PBR / RT<br/>Rhai Mods · 3D Editor"]:::planned
@@ -67,6 +67,7 @@ flowchart LR
 | `RenderTextureSet` textures | `13,833` (`9,384` DXT1, `4,293` DXT5, `151` BGRA8, `5` RGB565) | Pure-Rust RGBA8 decode |
 | `RenderModelTemplate` models | `6,604` (`70,606` batches, `17,153` materials, `18,233` anim clips) | Full draw/material/skin/skeleton parse |
 | `EntityPlacement` resources | `290 / 290` (`22,805` entities, `22,702` transforms, `6,993` `.scene` refs) | RH-to-D3D9 world transform verified |
+| `ClankBodyTemplate` collision | `2,553 / 2,553` (`35,273` shapes, `339,646` verts, `538,164` tris) | Full `0x043100`/`0x044100` parse + AABB check |
 
 </details>
 

@@ -7,7 +7,9 @@ use std::{
     time::Instant,
 };
 
-use back2frights_packfile::assets::{EvaluatedLighting, FogState, SceneLighting, ShCoefficients};
+use back2frights_packfile::assets::{
+    CollisionQuery, CollisionWorld, EvaluatedLighting, FogState, SceneLighting, ShCoefficients,
+};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 use wgpu::util::DeviceExt;
@@ -23,10 +25,11 @@ use winit::{
 use crate::{
     ViewerError,
     animation::AnimatedModel,
+    collision::build_collision_overlay,
     inspect::{SceneHit, pick_scene, pick_scene_filtered},
     material::{
-        AddressMode, CullMode, DepthTest, DiagnosticMode, FilterMode, MaterialMode,
-        MaterialSettings, MaterialState, SamplerSettings, ShaderTechnique,
+        AddressMode, CullMode, DepthTest, DiagnosticMode, FilterMode, MaterialLighting,
+        MaterialMode, MaterialSettings, MaterialState, SamplerSettings, ShaderTechnique,
     },
     regions::{RegionRenderOptions, RegionVisibility, build_trigger_wireframe_vertices},
     scene::{GpuVertex, LevelLoadStats, SceneBatch, SceneData, SceneProvenance, SceneTexture},
@@ -170,12 +173,29 @@ impl MaterialUniforms {
     }
 }
 
+const WALK_CAPSULE_RADIUS: f32 = 0.35;
+const WALK_CAPSULE_HEIGHT: f32 = 1.6;
+const WALK_EYE_HEIGHT: f32 = 1.35;
+const WALK_DEFAULT_SPEED: f32 = 5.5;
+const WALK_GRAVITY: f32 = 18.0;
+const WALK_JUMP_SPEED: f32 = 6.5;
+
+/// Collision geometry visualization mode.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum CollisionRenderMode {
+    #[default]
+    Off,
+    Overlay,
+    Only,
+}
+
 /// Camera interaction mode.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum CameraMode {
     #[default]
     Orbit,
     FreeFly,
+    Walk,
 }
 
 /// Configuration for initializing a viewer camera.
@@ -246,7 +266,7 @@ pub fn angles_from_forward(forward: Vec3) -> (f32, f32) {
     (yaw_deg, pitch_deg)
 }
 
-/// Orbit and Free-Fly camera in Direct3D 9 left-handed coordinates.
+/// Orbit, Free-Fly, and grounded Walk camera in Direct3D 9 left-handed coordinates.
 #[derive(Clone, Debug)]
 pub struct Camera {
     mode: CameraMode,
@@ -259,6 +279,8 @@ pub struct Camera {
     fly_yaw_deg: f32,
     fly_pitch_deg: f32,
     fly_speed: f32,
+    walk_velocity_y: f32,
+    walk_grounded: bool,
     initial_mode: CameraMode,
     initial_center: Vec3,
     initial_yaw_deg: f32,
@@ -300,16 +322,43 @@ impl Camera {
         let clamped_pitch = options.pitch_deg.clamp(-89.0, 89.0);
         let zoom = orbit.zoom.clamp(0.15, 8.0);
         let default_orbit_eye = orbit_eye_for(center, radius, options.yaw_deg, clamped_pitch, zoom);
-        let (fly_eye, fly_yaw_deg, fly_pitch_deg) = if let Some(eye) = options.eye {
+        let (mut fly_eye, fly_yaw_deg, mut fly_pitch_deg) = if let Some(eye) = options.eye {
             (Vec3::from_array(eye), options.yaw_deg, clamped_pitch)
         } else {
             let dir = (center - default_orbit_eye).normalize_or(Vec3::Z);
             let (yaw, pitch) = angles_from_forward(dir);
             (default_orbit_eye, yaw, pitch)
         };
-        let fly_speed = options
-            .move_speed
-            .unwrap_or_else(|| (radius * 0.25).clamp(4.0, 40.0));
+        let mut walk_grounded = false;
+        if options.mode == CameraMode::Walk {
+            if options.eye.is_none() {
+                fly_pitch_deg = 0.0;
+            }
+            if let Some(world) = &scene.collision_world {
+                if let Some(eye) = options.eye {
+                    if let Some(hit) = world.ground_height_at([eye[0], eye[1] + 0.5, eye[2]], 4.0) {
+                        fly_eye = Vec3::new(eye[0], hit.height + WALK_EYE_HEIGHT, eye[2]);
+                        walk_grounded = true;
+                    }
+                } else {
+                    let probe_top = scene.bounds_max[1] + 2.0;
+                    let max_drop = (scene.bounds_max[1] - scene.bounds_min[1]).max(4.0) + 4.0;
+                    if let Some(hit) =
+                        world.ground_height_at([center.x, probe_top, center.z], max_drop)
+                    {
+                        fly_eye = Vec3::new(center.x, hit.height + WALK_EYE_HEIGHT, center.z);
+                        walk_grounded = true;
+                    }
+                }
+            }
+        }
+        let fly_speed = options.move_speed.unwrap_or_else(|| {
+            if options.mode == CameraMode::Walk {
+                WALK_DEFAULT_SPEED
+            } else {
+                (radius * 0.25).clamp(4.0, 40.0)
+            }
+        });
 
         Self {
             mode: options.mode,
@@ -322,6 +371,8 @@ impl Camera {
             fly_yaw_deg,
             fly_pitch_deg,
             fly_speed,
+            walk_velocity_y: 0.0,
+            walk_grounded,
             initial_mode: options.mode,
             initial_center: center,
             initial_yaw_deg: options.yaw_deg,
@@ -342,7 +393,7 @@ impl Camera {
     pub fn eye(&self) -> Vec3 {
         match self.mode {
             CameraMode::Orbit => self.orbit_eye_and_distance().0,
-            CameraMode::FreeFly => self.fly_eye,
+            CameraMode::FreeFly | CameraMode::Walk => self.fly_eye,
         }
     }
 
@@ -353,14 +404,14 @@ impl Camera {
     pub fn yaw_deg(&self) -> f32 {
         match self.mode {
             CameraMode::Orbit => self.yaw_deg,
-            CameraMode::FreeFly => self.fly_yaw_deg,
+            CameraMode::FreeFly | CameraMode::Walk => self.fly_yaw_deg,
         }
     }
 
     pub fn pitch_deg(&self) -> f32 {
         match self.mode {
             CameraMode::Orbit => self.pitch_deg,
-            CameraMode::FreeFly => self.fly_pitch_deg,
+            CameraMode::FreeFly | CameraMode::Walk => self.fly_pitch_deg,
         }
     }
 
@@ -368,10 +419,16 @@ impl Camera {
         self.fly_speed
     }
 
+    pub fn is_walk_airborne(&self) -> bool {
+        self.mode == CameraMode::Walk && (!self.walk_grounded || self.walk_velocity_y.abs() > 1e-4)
+    }
+
     pub fn forward(&self) -> Vec3 {
         match self.mode {
             CameraMode::Orbit => (self.center - self.eye()).normalize_or(Vec3::Z),
-            CameraMode::FreeFly => forward_from_angles(self.fly_yaw_deg, self.fly_pitch_deg),
+            CameraMode::FreeFly | CameraMode::Walk => {
+                forward_from_angles(self.fly_yaw_deg, self.fly_pitch_deg)
+            }
         }
     }
 
@@ -390,6 +447,8 @@ impl Camera {
         self.fly_yaw_deg = self.initial_fly_yaw_deg;
         self.fly_pitch_deg = self.initial_fly_pitch_deg;
         self.fly_speed = self.initial_fly_speed;
+        self.walk_velocity_y = 0.0;
+        self.walk_grounded = false;
         self.turntable = false;
     }
 
@@ -409,16 +468,39 @@ impl Camera {
                 self.turntable = false;
                 self.mode = CameraMode::FreeFly;
             }
-            CameraMode::FreeFly => {
+            CameraMode::FreeFly | CameraMode::Walk => {
                 let (_, orbit_distance) = self.orbit_eye_and_distance();
                 let forward = forward_from_angles(self.fly_yaw_deg, self.fly_pitch_deg);
                 self.center = self.fly_eye + forward * orbit_distance;
                 let (yaw, pitch) = angles_from_forward(-forward);
                 self.yaw_deg = yaw;
                 self.pitch_deg = pitch;
+                self.walk_velocity_y = 0.0;
                 self.mode = CameraMode::Orbit;
             }
         }
+    }
+
+    /// Switch between grounded [`CameraMode::Walk`] and [`CameraMode::FreeFly`].
+    pub fn toggle_walk_mode(&mut self, collision_world: Option<&CollisionWorld>) {
+        if self.mode == CameraMode::Walk {
+            self.walk_velocity_y = 0.0;
+            self.mode = CameraMode::FreeFly;
+            return;
+        }
+        if self.mode == CameraMode::Orbit {
+            self.toggle_mode();
+        }
+        self.walk_velocity_y = 0.0;
+        self.walk_grounded = false;
+        if let Some(world) = collision_world {
+            let eye = self.fly_eye;
+            if let Some(hit) = world.ground_height_at([eye.x, eye.y + 0.5, eye.z], 10.0) {
+                self.fly_eye.y = hit.height + WALK_EYE_HEIGHT;
+                self.walk_grounded = true;
+            }
+        }
+        self.mode = CameraMode::Walk;
     }
 
     /// Advance Free-Fly camera position based on held movement keys and elapsed seconds `dt`.
@@ -465,6 +547,97 @@ impl Camera {
         true
     }
 
+    /// Advance grounded Walk camera using [`CollisionWorld::move_grounded_capsule`].
+    pub fn apply_walk_movement(
+        &mut self,
+        keys: &HashSet<KeyCode>,
+        dt: f32,
+        collision_world: Option<&CollisionWorld>,
+    ) -> bool {
+        if self.mode != CameraMode::Walk || dt <= 0.0 {
+            return false;
+        }
+        let yaw = self.fly_yaw_deg.to_radians();
+        let forward_xz = Vec3::new(yaw.sin(), 0.0, yaw.cos());
+        let right_xz = Vec3::new(yaw.cos(), 0.0, -yaw.sin());
+
+        let mut horiz = Vec3::ZERO;
+        if keys.contains(&KeyCode::KeyW) {
+            horiz += forward_xz;
+        }
+        if keys.contains(&KeyCode::KeyS) {
+            horiz -= forward_xz;
+        }
+        if keys.contains(&KeyCode::KeyD) {
+            horiz += right_xz;
+        }
+        if keys.contains(&KeyCode::KeyA) {
+            horiz -= right_xz;
+        }
+
+        let boost = if keys.contains(&KeyCode::ShiftLeft) || keys.contains(&KeyCode::ShiftRight) {
+            2.5
+        } else {
+            1.0
+        };
+        let speed = self.fly_speed.min(25.0) * boost;
+        let horiz_delta = if horiz.length_squared() > 0.0 {
+            horiz.normalize() * (speed * dt)
+        } else {
+            Vec3::ZERO
+        };
+
+        if self.walk_grounded && keys.contains(&KeyCode::Space) {
+            self.walk_velocity_y = WALK_JUMP_SPEED;
+            self.walk_grounded = false;
+        }
+
+        let has_world = collision_world.is_some_and(|w| !w.is_empty());
+        if has_world {
+            self.walk_velocity_y = (self.walk_velocity_y - WALK_GRAVITY * dt).max(-30.0);
+        } else {
+            self.walk_velocity_y = 0.0;
+        }
+        let dy = if self.walk_grounded && self.walk_velocity_y <= 0.0 {
+            -0.05
+        } else {
+            self.walk_velocity_y * dt
+        };
+
+        if let Some(world) = collision_world.filter(|w| !w.is_empty()) {
+            let foot = [
+                self.fly_eye.x,
+                self.fly_eye.y - WALK_EYE_HEIGHT,
+                self.fly_eye.z,
+            ];
+            let sweep = world.move_grounded_capsule(
+                foot,
+                [horiz_delta.x, dy, horiz_delta.z],
+                WALK_CAPSULE_RADIUS,
+                WALK_CAPSULE_HEIGHT,
+            );
+            let new_eye = Vec3::new(
+                sweep.position[0],
+                sweep.position[1] + WALK_EYE_HEIGHT,
+                sweep.position[2],
+            );
+            let moved = (new_eye - self.fly_eye).length_squared() > 1e-10
+                || sweep.grounded != self.walk_grounded;
+            self.fly_eye = new_eye;
+            self.walk_grounded = sweep.grounded;
+            if sweep.grounded && self.walk_velocity_y < 0.0 {
+                self.walk_velocity_y = 0.0;
+            }
+            moved
+        } else {
+            if horiz_delta.length_squared() <= 0.0 {
+                return false;
+            }
+            self.fly_eye += horiz_delta;
+            true
+        }
+    }
+
     /// Apply pointer drag delta `(dx, dy)` in pixels for the active camera mode.
     pub fn apply_mouse_drag(&mut self, dx: f32, dy: f32) {
         match self.mode {
@@ -474,20 +647,20 @@ impl Camera {
                 self.yaw_deg += dx * 0.4;
                 self.pitch_deg = (self.pitch_deg + dy * 0.4).clamp(-89.0, 89.0);
             }
-            CameraMode::FreeFly => {
+            CameraMode::FreeFly | CameraMode::Walk => {
                 self.fly_yaw_deg += dx * 0.25;
                 self.fly_pitch_deg = (self.fly_pitch_deg - dy * 0.25).clamp(-89.0, 89.0);
             }
         }
     }
 
-    /// Apply mouse wheel delta for zoom (`Orbit`) or movement speed (`FreeFly`).
+    /// Apply mouse wheel delta for zoom (`Orbit`) or movement speed (`FreeFly`/`Walk`).
     pub fn apply_mouse_wheel(&mut self, scroll: f32) {
         match self.mode {
             CameraMode::Orbit => {
                 self.zoom = (self.zoom * (1.0 - scroll * 0.1)).clamp(0.15, 8.0);
             }
-            CameraMode::FreeFly => {
+            CameraMode::FreeFly | CameraMode::Walk => {
                 let scale = (1.0 + scroll * 0.15).clamp(0.25, 4.0);
                 self.fly_speed = (self.fly_speed * scale).clamp(0.5, 500.0);
             }
@@ -515,7 +688,7 @@ impl Camera {
                 let (eye, _) = self.orbit_eye_and_distance();
                 Mat4::look_at_lh(eye, self.center, Vec3::Y)
             }
-            CameraMode::FreeFly => {
+            CameraMode::FreeFly | CameraMode::Walk => {
                 let forward = forward_from_angles(self.fly_yaw_deg, self.fly_pitch_deg);
                 Mat4::look_at_lh(self.fly_eye, self.fly_eye + forward, Vec3::Y)
             }
@@ -534,7 +707,7 @@ impl Camera {
                 let far = distance + self.radius * 4.0 + 10.0;
                 (near, far)
             }
-            CameraMode::FreeFly => {
+            CameraMode::FreeFly | CameraMode::Walk => {
                 let near = (self.radius * 0.002).clamp(0.05, 0.5);
                 let far = (self.radius * 8.0).max(2000.0);
                 (near, far)
@@ -676,6 +849,13 @@ impl Camera {
                 let [x, y, z] = self.fly_eye.to_array();
                 format!(
                     "--camera fly --eye={x},{y},{z} --yaw={yaw} --pitch={pitch} --move-speed={}",
+                    self.fly_speed
+                )
+            }
+            CameraMode::Walk => {
+                let [x, y, z] = self.fly_eye.to_array();
+                format!(
+                    "--camera walk --eye={x},{y},{z} --yaw={yaw} --pitch={pitch} --move-speed={}",
                     self.fly_speed
                 )
             }
@@ -822,6 +1002,21 @@ struct DrawQueue {
     transparent: Vec<(usize, f32)>,
 }
 
+struct GpuCollisionOverlay {
+    fill_vertex_buffer: wgpu::Buffer,
+    fill_index_buffer: wgpu::Buffer,
+    fill_index_count: u32,
+    wireframe_vertex_buffer: wgpu::Buffer,
+    wireframe_index_buffer: wgpu::Buffer,
+    wireframe_index_count: u32,
+    overlay_fill_pipeline: wgpu::RenderPipeline,
+    solid_fill_pipeline: wgpu::RenderPipeline,
+    wireframe_pipeline: wgpu::RenderPipeline,
+    overlay_fill_bind_group: wgpu::BindGroup,
+    solid_fill_bind_group: wgpu::BindGroup,
+    wireframe_bind_group: wgpu::BindGroup,
+}
+
 struct GpuRenderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -833,6 +1028,7 @@ struct GpuRenderer {
     frame_bind_group: wgpu::BindGroup,
     batches: Vec<GpuBatch>,
     draw_queues: BTreeMap<i32, DrawQueue>,
+    collision_overlay: Option<GpuCollisionOverlay>,
     uploaded_textures: usize,
     texture_bytes: usize,
     has_animated_materials: bool,
@@ -1185,6 +1381,28 @@ impl GpuRenderer {
             })
             .collect();
 
+        let collision_overlay = scene
+            .collision_world
+            .as_ref()
+            .and_then(build_collision_overlay)
+            .map(|overlay| {
+                build_gpu_collision_overlay(
+                    &device,
+                    &shader,
+                    &pipeline_layout,
+                    &material_bind_group_layout,
+                    &vertex_layouts,
+                    color_format,
+                    &fallback_view,
+                    samplers
+                        .values()
+                        .next()
+                        .cloned()
+                        .unwrap_or_else(|| make_sampler(&device, SamplerSettings::default())),
+                    &overlay,
+                )
+            });
+
         Self {
             device,
             queue,
@@ -1196,6 +1414,7 @@ impl GpuRenderer {
             frame_bind_group,
             batches,
             draw_queues,
+            collision_overlay,
             uploaded_textures,
             texture_bytes,
             has_animated_materials,
@@ -1261,7 +1480,7 @@ impl GpuRenderer {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn encode_with_options(
+    fn encode_with_options_and_collision(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
         color_view: &wgpu::TextureView,
@@ -1274,16 +1493,19 @@ impl GpuRenderer {
         show_triggers: bool,
         scene_lighting: Option<&SceneLighting>,
         lighting_options: LightingOptions,
+        collision_mode: CollisionRenderMode,
     ) {
-        let forward = camera.forward();
-        let eye = camera.eye();
-        for queue in self.draw_queues.values_mut() {
-            for (index, depth) in &mut queue.transparent {
-                *depth = forward.dot(self.batches[*index].center - eye);
+        if collision_mode != CollisionRenderMode::Only {
+            let forward = camera.forward();
+            let eye = camera.eye();
+            for queue in self.draw_queues.values_mut() {
+                for (index, depth) in &mut queue.transparent {
+                    *depth = forward.dot(self.batches[*index].center - eye);
+                }
+                queue
+                    .transparent
+                    .sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
             }
-            queue
-                .transparent
-                .sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         }
 
         let uniforms = camera.uniforms(
@@ -1304,6 +1526,7 @@ impl GpuRenderer {
             visibility,
             show_triggers,
             frustum_planes.as_ref(),
+            collision_mode,
         );
     }
 
@@ -1317,6 +1540,7 @@ impl GpuRenderer {
         visibility: &RegionVisibility,
         show_triggers: bool,
         frustum_planes: Option<&[[f32; 4]; 6]>,
+        collision_mode: CollisionRenderMode,
     ) {
         self.queue
             .write_buffer(&self.frame_uniform_buffer, 0, bytemuck::bytes_of(uniforms));
@@ -1344,42 +1568,44 @@ impl GpuRenderer {
         });
 
         pass.set_bind_group(0, &self.frame_bind_group, &[]);
-        let mut current_pipeline = None;
-        let mut current_binding = None;
-        let indices = self.draw_queues.values().flat_map(|queue| {
-            queue
-                .solid
-                .iter()
-                .copied()
-                .chain(queue.transparent.iter().map(|&(index, _)| index))
-        });
-        for index in indices {
-            let batch = &self.batches[index];
-            if !visibility.is_batch_visible(batch.region_index) {
-                continue;
+        if collision_mode != CollisionRenderMode::Only {
+            let mut current_pipeline = None;
+            let mut current_binding = None;
+            let indices = self.draw_queues.values().flat_map(|queue| {
+                queue
+                    .solid
+                    .iter()
+                    .copied()
+                    .chain(queue.transparent.iter().map(|&(index, _)| index))
+            });
+            for index in indices {
+                let batch = &self.batches[index];
+                if !visibility.is_batch_visible(batch.region_index) {
+                    continue;
+                }
+                if let Some(planes) = frustum_planes
+                    && !batch.skip_frustum_cull
+                    && !aabb_intersects_frustum(
+                        batch.center.to_array(),
+                        batch.half_extents.to_array(),
+                        planes,
+                    )
+                {
+                    continue;
+                }
+                if current_pipeline != Some(batch.pipeline) {
+                    pass.set_pipeline(&self.pipelines[&batch.pipeline]);
+                    current_pipeline = Some(batch.pipeline);
+                }
+                if current_binding != Some(batch.material_binding) {
+                    pass.set_bind_group(1, &self.material_bindings[batch.material_binding], &[]);
+                    current_binding = Some(batch.material_binding);
+                }
+                pass.set_vertex_buffer(0, batch.vertex_buffer.slice(..));
+                pass.set_index_buffer(batch.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                let instance = index as u32;
+                pass.draw_indexed(0..batch.index_count, 0, instance..instance + 1);
             }
-            if let Some(planes) = frustum_planes
-                && !batch.skip_frustum_cull
-                && !aabb_intersects_frustum(
-                    batch.center.to_array(),
-                    batch.half_extents.to_array(),
-                    planes,
-                )
-            {
-                continue;
-            }
-            if current_pipeline != Some(batch.pipeline) {
-                pass.set_pipeline(&self.pipelines[&batch.pipeline]);
-                current_pipeline = Some(batch.pipeline);
-            }
-            if current_binding != Some(batch.material_binding) {
-                pass.set_bind_group(1, &self.material_bindings[batch.material_binding], &[]);
-                current_binding = Some(batch.material_binding);
-            }
-            pass.set_vertex_buffer(0, batch.vertex_buffer.slice(..));
-            pass.set_index_buffer(batch.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-            let instance = index as u32;
-            pass.draw_indexed(0..batch.index_count, 0, instance..instance + 1);
         }
 
         if show_triggers && let Some((vb, vertex_count)) = &self.trigger_wireframe_vb {
@@ -1387,6 +1613,223 @@ impl GpuRenderer {
             pass.set_vertex_buffer(0, vb.slice(..));
             pass.draw(0..*vertex_count, 0..1);
         }
+
+        if collision_mode != CollisionRenderMode::Off
+            && let Some(overlay) = &self.collision_overlay
+        {
+            let (fill_pipeline, fill_binding) = if collision_mode == CollisionRenderMode::Only {
+                (&overlay.solid_fill_pipeline, &overlay.solid_fill_bind_group)
+            } else {
+                (
+                    &overlay.overlay_fill_pipeline,
+                    &overlay.overlay_fill_bind_group,
+                )
+            };
+            pass.set_pipeline(fill_pipeline);
+            pass.set_bind_group(1, fill_binding, &[]);
+            pass.set_vertex_buffer(0, overlay.fill_vertex_buffer.slice(..));
+            pass.set_index_buffer(
+                overlay.fill_index_buffer.slice(..),
+                wgpu::IndexFormat::Uint32,
+            );
+            pass.draw_indexed(0..overlay.fill_index_count, 0, 0..1);
+
+            if overlay.wireframe_index_count > 0 {
+                pass.set_pipeline(&overlay.wireframe_pipeline);
+                pass.set_bind_group(1, &overlay.wireframe_bind_group, &[]);
+                pass.set_vertex_buffer(0, overlay.wireframe_vertex_buffer.slice(..));
+                pass.set_index_buffer(
+                    overlay.wireframe_index_buffer.slice(..),
+                    wgpu::IndexFormat::Uint32,
+                );
+                pass.draw_indexed(0..overlay.wireframe_index_count, 0, 0..1);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_gpu_collision_overlay(
+    device: &wgpu::Device,
+    shader: &wgpu::ShaderModule,
+    pipeline_layout: &wgpu::PipelineLayout,
+    material_bind_group_layout: &wgpu::BindGroupLayout,
+    vertex_layouts: &[wgpu::VertexBufferLayout<'_>],
+    color_format: wgpu::TextureFormat,
+    fallback_view: &wgpu::TextureView,
+    sampler: wgpu::Sampler,
+    overlay: &crate::collision::CollisionOverlayGeometry,
+) -> GpuCollisionOverlay {
+    let fill_vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("collision-fill-vb"),
+        contents: bytemuck::cast_slice(&overlay.fill_batch.vertices),
+        usage: wgpu::BufferUsages::VERTEX,
+    });
+    let fill_index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("collision-fill-ib"),
+        contents: bytemuck::cast_slice(&overlay.fill_batch.indices),
+        usage: wgpu::BufferUsages::INDEX,
+    });
+    let wireframe_vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("collision-wire-vb"),
+        contents: bytemuck::cast_slice(&overlay.wireframe_batch.vertices),
+        usage: wgpu::BufferUsages::VERTEX,
+    });
+    let wireframe_index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("collision-wire-ib"),
+        contents: bytemuck::cast_slice(&overlay.wireframe_batch.indices),
+        usage: wgpu::BufferUsages::INDEX,
+    });
+
+    let make_collision_pipeline = |label: &str,
+                                   topology: wgpu::PrimitiveTopology,
+                                   blend: wgpu::BlendState,
+                                   depth_write: bool,
+                                   depth_compare: wgpu::CompareFunction,
+                                   bias: wgpu::DepthBiasState| {
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(label),
+            layout: Some(pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: shader,
+                entry_point: Some("vs_main"),
+                buffers: vertex_layouts,
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: color_format,
+                    blend: Some(blend),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                unclipped_depth: false,
+                conservative: false,
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: depth_write,
+                depth_compare,
+                stencil: wgpu::StencilState::default(),
+                bias,
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        })
+    };
+
+    let overlay_fill_pipeline = make_collision_pipeline(
+        "collision-overlay-fill-pipeline",
+        wgpu::PrimitiveTopology::TriangleList,
+        wgpu::BlendState::ALPHA_BLENDING,
+        false,
+        wgpu::CompareFunction::LessEqual,
+        wgpu::DepthBiasState {
+            constant: -2,
+            slope_scale: -1.0,
+            clamp: 0.0,
+        },
+    );
+    let solid_fill_pipeline = make_collision_pipeline(
+        "collision-solid-fill-pipeline",
+        wgpu::PrimitiveTopology::TriangleList,
+        wgpu::BlendState::REPLACE,
+        true,
+        wgpu::CompareFunction::Less,
+        wgpu::DepthBiasState::default(),
+    );
+    let wireframe_pipeline = make_collision_pipeline(
+        "collision-wireframe-pipeline",
+        wgpu::PrimitiveTopology::LineList,
+        wgpu::BlendState::ALPHA_BLENDING,
+        false,
+        wgpu::CompareFunction::LessEqual,
+        wgpu::DepthBiasState {
+            constant: -4,
+            slope_scale: -1.5,
+            clamp: 0.0,
+        },
+    );
+
+    let make_bind_group =
+        |label: &str, alpha: f32, mode: MaterialMode, lighting: MaterialLighting| {
+            let state = MaterialState {
+                mode,
+                lighting,
+                ..Default::default()
+            };
+            let uniform = MaterialUniforms::new([1.0, 1.0, 1.0, alpha], state, false);
+            let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(label),
+                contents: bytemuck::bytes_of(&uniform),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(label),
+                layout: material_bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(fallback_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(&sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(fallback_view),
+                    },
+                ],
+            })
+        };
+
+    let overlay_fill_bind_group = make_bind_group(
+        "collision-overlay-fill-bg",
+        0.30,
+        MaterialMode::AlphaBlend,
+        MaterialLighting::Preview,
+    );
+    let solid_fill_bind_group = make_bind_group(
+        "collision-solid-fill-bg",
+        1.0,
+        MaterialMode::Opaque,
+        MaterialLighting::Preview,
+    );
+    let wireframe_bind_group = make_bind_group(
+        "collision-wire-bg",
+        0.95,
+        MaterialMode::AlphaBlend,
+        MaterialLighting::Unlit,
+    );
+
+    GpuCollisionOverlay {
+        fill_vertex_buffer,
+        fill_index_buffer,
+        fill_index_count: overlay.fill_batch.indices.len() as u32,
+        wireframe_vertex_buffer,
+        wireframe_index_buffer,
+        wireframe_index_count: overlay.wireframe_batch.indices.len() as u32,
+        overlay_fill_pipeline,
+        solid_fill_pipeline,
+        wireframe_pipeline,
+        overlay_fill_bind_group,
+        solid_fill_bind_group,
+        wireframe_bind_group,
     }
 }
 
@@ -1560,6 +2003,32 @@ pub fn render_offscreen_with_region_options(
     )
 }
 
+/// Render offscreen with optional collision overlay or collision-only visualization.
+#[allow(clippy::too_many_arguments)]
+pub fn render_offscreen_with_collision(
+    scene: &SceneData,
+    width: u32,
+    height: u32,
+    camera: &Camera,
+    materials: &MaterialSettings,
+    diagnostic: DiagnosticMode,
+    time_sec: f32,
+    collision_mode: CollisionRenderMode,
+) -> Result<(Vec<u8>, RenderStats), ViewerError> {
+    render_offscreen_with_all_options(
+        scene,
+        width,
+        height,
+        camera,
+        materials,
+        diagnostic,
+        time_sec,
+        &RegionRenderOptions::default(),
+        LightingOptions::default(),
+        collision_mode,
+    )
+}
+
 /// Render offscreen with regional visibility filtering and explicit lighting/fog options.
 #[allow(clippy::too_many_arguments)]
 pub fn render_offscreen_with_lighting_options(
@@ -1572,6 +2041,34 @@ pub fn render_offscreen_with_lighting_options(
     time_sec: f32,
     region_options: &RegionRenderOptions,
     lighting_options: LightingOptions,
+) -> Result<(Vec<u8>, RenderStats), ViewerError> {
+    render_offscreen_with_all_options(
+        scene,
+        width,
+        height,
+        camera,
+        materials,
+        diagnostic,
+        time_sec,
+        region_options,
+        lighting_options,
+        CollisionRenderMode::Off,
+    )
+}
+
+/// Render offscreen with full region, lighting/fog, and collision overlay options.
+#[allow(clippy::too_many_arguments)]
+pub fn render_offscreen_with_all_options(
+    scene: &SceneData,
+    width: u32,
+    height: u32,
+    camera: &Camera,
+    materials: &MaterialSettings,
+    diagnostic: DiagnosticMode,
+    time_sec: f32,
+    region_options: &RegionRenderOptions,
+    lighting_options: LightingOptions,
+    collision_mode: CollisionRenderMode,
 ) -> Result<(Vec<u8>, RenderStats), ViewerError> {
     if width == 0 || height == 0 {
         return Err(ViewerError::InvalidDimensions { width, height });
@@ -1631,7 +2128,7 @@ pub fn render_offscreen_with_lighting_options(
         .create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("offscreen-encoder"),
         });
-    renderer.encode_with_options(
+    renderer.encode_with_options_and_collision(
         &mut encoder,
         &color_view,
         &depth_view,
@@ -1643,6 +2140,7 @@ pub fn render_offscreen_with_lighting_options(
         region_options.show_triggers,
         scene.scene_lighting.as_ref(),
         lighting_options,
+        collision_mode,
     );
     encoder.copy_texture_to_buffer(
         wgpu::TexelCopyTextureInfo {
@@ -1776,6 +2274,7 @@ pub struct WindowOptions {
     pub materials: MaterialSettings,
     pub provenance: SceneProvenance,
     pub diagnostic_mode: DiagnosticMode,
+    pub collision_mode: CollisionRenderMode,
     pub level_stats: Option<LevelLoadStats>,
     pub time_sec: f32,
     pub animation: Option<AnimatedModel>,
@@ -2000,6 +2499,7 @@ struct ViewerApp<'options> {
     provenance: &'options SceneProvenance,
     level_stats: Option<&'options LevelLoadStats>,
     diagnostic_mode: DiagnosticMode,
+    collision_mode: CollisionRenderMode,
     elapsed_time: f32,
     animation: Option<AnimatedModel>,
     skewing: Option<SkewingAnimator>,
@@ -2042,6 +2542,7 @@ impl<'options> ViewerApp<'options> {
             provenance: &options.provenance,
             level_stats: options.level_stats.as_ref(),
             diagnostic_mode: options.diagnostic_mode,
+            collision_mode: options.collision_mode,
             elapsed_time: if options.time_sec.is_finite() {
                 options.time_sec
             } else {
@@ -2061,7 +2562,7 @@ impl<'options> ViewerApp<'options> {
     fn is_dragging(&self) -> bool {
         match self.camera.mode() {
             CameraMode::Orbit => self.left_mouse_down,
-            CameraMode::FreeFly => self.left_mouse_down || self.right_mouse_down,
+            CameraMode::FreeFly | CameraMode::Walk => self.left_mouse_down || self.right_mouse_down,
         }
     }
 
@@ -2163,6 +2664,13 @@ impl<'options> ViewerApp<'options> {
             CameraMode::FreeFly => {
                 self.camera.apply_free_fly_movement(&self.held_keys, dt);
             }
+            CameraMode::Walk => {
+                self.camera.apply_walk_movement(
+                    &self.held_keys,
+                    dt,
+                    self.scene.collision_world.as_ref(),
+                );
+            }
             _ => {}
         }
 
@@ -2243,7 +2751,7 @@ impl<'options> ViewerApp<'options> {
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("window-encoder"),
                 });
-        state.renderer.encode_with_options(
+        state.renderer.encode_with_options_and_collision(
             &mut encoder,
             &view,
             &state.depth_view,
@@ -2255,6 +2763,7 @@ impl<'options> ViewerApp<'options> {
             self.show_triggers,
             self.scene.scene_lighting.as_ref(),
             self.lighting,
+            self.collision_mode,
         );
         state.renderer.queue.submit(Some(encoder.finish()));
         output.present();
@@ -2282,6 +2791,9 @@ impl<'options> ViewerApp<'options> {
         let keep_animating = match self.camera.mode() {
             CameraMode::Orbit => self.camera.turntable,
             CameraMode::FreeFly => has_free_fly_movement_key(&self.held_keys),
+            CameraMode::Walk => {
+                has_free_fly_movement_key(&self.held_keys) || self.camera.is_walk_airborne()
+            }
         };
         if keep_animating
             || state.renderer.has_animated_materials
@@ -2353,6 +2865,11 @@ impl<'options> ViewerApp<'options> {
         }
         if self.diagnostic_mode != DiagnosticMode::Lit {
             title.push_str(&format!(" | {}", self.diagnostic_mode.name()));
+        }
+        match self.collision_mode {
+            CollisionRenderMode::Off => {}
+            CollisionRenderMode::Overlay => title.push_str(" | Collision"),
+            CollisionRenderMode::Only => title.push_str(" | CollisionOnly"),
         }
         title
     }
@@ -2498,6 +3015,27 @@ impl ApplicationHandler for ViewerApp<'_> {
                                 }
                                 self.request_redraw();
                             }
+                            KeyCode::KeyC if !event.repeat => {
+                                self.collision_mode = match self.collision_mode {
+                                    CollisionRenderMode::Off => CollisionRenderMode::Overlay,
+                                    CollisionRenderMode::Overlay | CollisionRenderMode::Only => {
+                                        CollisionRenderMode::Off
+                                    }
+                                };
+                                if self.diagnostics.is_none()
+                                    && let Some(state) = &self.state
+                                {
+                                    state.window.set_title(&self.window_title());
+                                }
+                                self.request_redraw();
+                            }
+                            KeyCode::KeyG if !event.repeat => {
+                                self.camera
+                                    .toggle_walk_mode(self.scene.collision_world.as_ref());
+                                self.last_tick = Instant::now();
+                                self.last_cursor = None;
+                                self.request_redraw();
+                            }
                             KeyCode::KeyR if !event.repeat => {
                                 self.camera.reset();
                                 self.request_redraw();
@@ -2566,7 +3104,7 @@ impl ApplicationHandler for ViewerApp<'_> {
                             .animation
                             .as_ref()
                             .is_some_and(AnimatedModel::has_clips);
-                        if self.camera.mode() == CameraMode::FreeFly
+                        if matches!(self.camera.mode(), CameraMode::FreeFly | CameraMode::Walk)
                             && is_free_fly_movement_key(code)
                             && !(anim_uses_space && code == KeyCode::Space)
                         {

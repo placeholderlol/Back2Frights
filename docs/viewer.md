@@ -118,8 +118,16 @@ At the street viewpoint, the queue-5 lamp cone becomes translucent and the black
 ### Controls
 
 - **`Tab`**: Toggle between `Orbit` and `FreeFly` camera modes without jumping the view
+- **`G`**: Toggle grounded collision-swept `Walk` mode (snaps to `ClankBodyTemplate` floor beneath camera; `WASD` walks with step-up and wall slide, `Space` jumps)
+- **`C`**: Toggle `ClankBodyTemplate` collision wireframe/fill overlay (`Off` / `Overlay`)
+- **`T`**: Toggle `EntityAreaTrigger` wireframe boxes
 - **`R`**: Reset camera mode, position, and orientation
 - **`Esc`**: Quit
+
+CLI flags for collision and walk mode:
+- `--collision`: Render `ClankBodyTemplate` collision meshes as a translucent surface-ID-colored overlay with wireframes
+- `--collision-only`: Render only `ClankBodyTemplate` collision meshes (hide visual geometry)
+- `--walk` (or `--camera walk`): Start in grounded collision-swept walk mode
 
 #### Orbit mode
 - **Left-mouse drag**: Orbit camera yaw and pitch
