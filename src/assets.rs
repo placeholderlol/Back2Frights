@@ -1,7 +1,10 @@
 //! Parsers for independently verified payload layouts in the PC Packfile.
 
 mod animation;
+mod audio;
 mod collision;
+mod cutscene;
+mod datatable;
 mod files;
 mod graphics;
 mod hunk;
@@ -17,10 +20,19 @@ pub use animation::{
     TrackChannelMask, evaluate_skeleton_pose, parse_all_animation_clips, parse_animation_clip,
     skin_batch_vertices, wrap_clip_time,
 };
+pub use audio::{
+    AudioError, SampleChunkVersion, SqueakSample, SqueakStream, StreamChunkVersion, StreamSource,
+    WaveFormat,
+};
 pub use collision::{
     ClankBody, ClankChunkVersion, ClankShape, ColliderInstance, CollisionError, CollisionQuery,
     CollisionWorld, GroundHit, MoveSweepResult, RayHit,
 };
+pub use cutscene::{
+    CutsceneCameraPose, CutsceneDescription, CutsceneError, CutsceneFrameState, CutsceneShot,
+    CutsceneTimeline, build_cutscene_shots, evaluate_cutscene_camera, parse_cutscene_descriptions,
+};
+pub use datatable::{DataTable, DataTableError, DataTableVersion};
 pub use files::{
     Directive, Manifest, ManifestChain, ManifestError, ManifestResolveError, ResolvedEntry,
     ResolvedHunk, ResolvedManifest,

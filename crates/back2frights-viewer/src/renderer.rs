@@ -2,13 +2,14 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs::File,
     io::BufWriter,
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
     time::Instant,
 };
 
 use back2frights_packfile::assets::{
-    CollisionQuery, CollisionWorld, EvaluatedLighting, FogState, SceneLighting, ShCoefficients,
+    CollisionQuery, CollisionWorld, CutsceneCameraPose, EvaluatedLighting, FogState, SceneLighting,
+    ShCoefficients,
 };
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
@@ -25,7 +26,9 @@ use winit::{
 use crate::{
     ViewerError,
     animation::AnimatedModel,
+    audio::AudioPlayer,
     collision::build_collision_overlay,
+    cutscene::CutscenePlayer,
     inspect::{SceneHit, pick_scene, pick_scene_filtered},
     material::{
         AddressMode, CullMode, DepthTest, DiagnosticMode, FilterMode, MaterialLighting,
@@ -291,6 +294,7 @@ pub struct Camera {
     initial_fly_pitch_deg: f32,
     initial_fly_speed: f32,
     turntable: bool,
+    cutscene_override: Option<CutsceneCameraPose>,
 }
 
 impl Camera {
@@ -383,7 +387,13 @@ impl Camera {
             initial_fly_pitch_deg: fly_pitch_deg,
             initial_fly_speed: fly_speed,
             turntable: false,
+            cutscene_override: None,
         }
+    }
+
+    /// Override the active camera with a skeleton-evaluated cutscene camera pose (or clear it).
+    pub fn set_cutscene_pose(&mut self, pose: Option<CutsceneCameraPose>) {
+        self.cutscene_override = pose;
     }
 
     pub fn mode(&self) -> CameraMode {
@@ -391,6 +401,9 @@ impl Camera {
     }
 
     pub fn eye(&self) -> Vec3 {
+        if let Some(pose) = self.cutscene_override {
+            return Vec3::from_array(pose.eye);
+        }
         match self.mode {
             CameraMode::Orbit => self.orbit_eye_and_distance().0,
             CameraMode::FreeFly | CameraMode::Walk => self.fly_eye,
@@ -424,6 +437,9 @@ impl Camera {
     }
 
     pub fn forward(&self) -> Vec3 {
+        if let Some(pose) = self.cutscene_override {
+            return Vec3::from_array(pose.forward).normalize_or(Vec3::Z);
+        }
         match self.mode {
             CameraMode::Orbit => (self.center - self.eye()).normalize_or(Vec3::Z),
             CameraMode::FreeFly | CameraMode::Walk => {
@@ -683,6 +699,12 @@ impl Camera {
 
     /// Compute the D3D9 left-handed view matrix.
     pub fn view_matrix(&self) -> Mat4 {
+        if let Some(pose) = self.cutscene_override {
+            let eye = Vec3::from_array(pose.eye);
+            let forward = Vec3::from_array(pose.forward).normalize_or(Vec3::Z);
+            let up = Vec3::from_array(pose.up).normalize_or(Vec3::Y);
+            return Mat4::look_at_lh(eye, eye + forward, up);
+        }
         match self.mode {
             CameraMode::Orbit => {
                 let (eye, _) = self.orbit_eye_and_distance();
@@ -698,6 +720,11 @@ impl Camera {
     /// Compute the D3D9 left-handed perspective projection matrix.
     pub fn proj_matrix(&self, width: u32, height: u32) -> Mat4 {
         let aspect = (width.max(1) as f32) / (height.max(1) as f32);
+        if let Some(pose) = self.cutscene_override {
+            let near = 0.1;
+            let far = (self.radius * 8.0).max(2000.0);
+            return Mat4::perspective_lh(pose.fov_y_deg.to_radians(), aspect, near, far);
+        }
         let (near, far) = match self.mode {
             CameraMode::Orbit => {
                 let (_, distance) = self.orbit_eye_and_distance();
@@ -2279,6 +2306,8 @@ pub struct WindowOptions {
     pub time_sec: f32,
     pub animation: Option<AnimatedModel>,
     pub skewing: Option<SkewingAnimator>,
+    pub cutscene: Option<CutscenePlayer>,
+    pub sound_dir: Option<PathBuf>,
     pub regions: RegionRenderOptions,
     pub lighting: LightingOptions,
     pub no_vsync: bool,
@@ -2503,6 +2532,9 @@ struct ViewerApp<'options> {
     elapsed_time: f32,
     animation: Option<AnimatedModel>,
     skewing: Option<SkewingAnimator>,
+    cutscene: Option<CutscenePlayer>,
+    cutscene_audio_started: bool,
+    audio: AudioPlayer,
     region_visibility: RegionVisibility,
     show_triggers: bool,
     lighting: LightingOptions,
@@ -2550,6 +2582,9 @@ impl<'options> ViewerApp<'options> {
             },
             animation: options.animation.clone(),
             skewing: options.skewing.clone(),
+            cutscene: options.cutscene.clone(),
+            cutscene_audio_started: false,
+            audio: AudioPlayer::new(options.sound_dir.clone()),
             region_visibility,
             show_triggers: options.regions.show_triggers,
             lighting: options.lighting,
@@ -2721,6 +2756,29 @@ impl<'options> ViewerApp<'options> {
                 .renderer
                 .update_vertices(&self.scene, skewing.dirty_batches());
         }
+        if let Some(cutscene) = &mut self.cutscene {
+            if !self.cutscene_audio_started {
+                self.cutscene_audio_started = true;
+                if let Some(filename) = cutscene.audio_stream_file()
+                    && let Some(path) = self.audio.resolve_stream_file(filename)
+                {
+                    self.audio.play_file(&path);
+                }
+            }
+            match cutscene.apply_at_time(&mut self.scene, self.elapsed_time) {
+                Ok((_frame, cam_pose, dirty)) => {
+                    self.camera.set_cutscene_pose(Some(cam_pose));
+                    if !dirty.is_empty() {
+                        state.renderer.update_vertices(&self.scene, &dirty);
+                    }
+                }
+                Err(err) => {
+                    self.fatal_error = Some(err);
+                    event_loop.exit();
+                    return;
+                }
+            }
+        }
 
         let output = match state.surface.get_current_texture() {
             Ok(frame) => frame,
@@ -2796,6 +2854,7 @@ impl<'options> ViewerApp<'options> {
             }
         };
         if keep_animating
+            || self.cutscene.is_some()
             || state.renderer.has_animated_materials
             || self
                 .animation

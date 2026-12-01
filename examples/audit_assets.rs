@@ -3,9 +3,10 @@ use std::{collections::BTreeMap, error::Error, io};
 use back2frights_packfile::{
     Packfile,
     assets::{
-        AnimationClips, ClankBody, ClankChunkVersion, EntityPlacement, HunkFile, Manifest,
-        MeshBuffers, Model, PlaybackMode, RegionController, RegionGraph, Texture2d,
-        evaluate_skeleton_pose, parse_animation_clip, skin_batch_vertices,
+        AnimationClips, ClankBody, ClankChunkVersion, DataTable, DataTableVersion, EntityPlacement,
+        HunkFile, Manifest, MeshBuffers, Model, PlaybackMode, RegionController, RegionGraph,
+        SqueakSample, SqueakStream, StreamSource, Texture2d, evaluate_skeleton_pose,
+        parse_animation_clip, skin_batch_vertices,
     },
 };
 
@@ -47,6 +48,15 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut clank_shapes = 0;
     let mut clank_vertices = 0;
     let mut clank_triangles = 0;
+    let mut datatables_041083 = 0;
+    let mut datatables_042083 = 0;
+    let mut datatable_rows = 0;
+    let mut datatable_cols = 0;
+    let mut squeak_samples = 0;
+    let mut squeak_sample_bytes = 0usize;
+    let mut squeak_streams_external = 0;
+    let mut squeak_streams_inline = 0;
+    let mut squeak_stream_codecs = BTreeMap::<String, usize>::new();
     for entry in entries {
         let bytes = pack.read_entry(entry.index, 32 * 1024 * 1024)?;
         let format = match bytes.as_slice() {
@@ -241,6 +251,38 @@ fn main() -> Result<(), Box<dyn Error>> {
                                 }
                             }
                         }
+                        b"TSEDataTable" => {
+                            let table = DataTable::parse(&resource).map_err(|error| {
+                                let name = String::from_utf8_lossy(resource.name);
+                                io::Error::other(format!("entry {} {name}: {error}", entry.index))
+                            })?;
+                            match table.version {
+                                DataTableVersion::V041083 => datatables_041083 += 1,
+                                DataTableVersion::V042083 => datatables_042083 += 1,
+                            }
+                            datatable_rows += table.row_count();
+                            datatable_cols += table.column_count();
+                        }
+                        b"SqueakSample" => {
+                            let sample = SqueakSample::parse(&resource).map_err(|error| {
+                                let name = String::from_utf8_lossy(resource.name);
+                                io::Error::other(format!("entry {} {name}: {error}", entry.index))
+                            })?;
+                            squeak_samples += 1;
+                            squeak_sample_bytes += sample.pcm_bytes.len();
+                        }
+                        b"SqueakStream" => {
+                            let stream = SqueakStream::parse(&resource).map_err(|error| {
+                                let name = String::from_utf8_lossy(resource.name);
+                                io::Error::other(format!("entry {} {name}: {error}", entry.index))
+                            })?;
+                            match stream.source {
+                                StreamSource::ExternalFile { .. } => squeak_streams_external += 1,
+                                StreamSource::InlineBytes(_) => squeak_streams_inline += 1,
+                            }
+                            let codec = stream.codec_str().unwrap_or("????").to_owned();
+                            *squeak_stream_codecs.entry(codec).or_default() += 1;
+                        }
                         _ => (),
                     }
                 }
@@ -312,5 +354,19 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("clank shapes\t{clank_shapes}");
     println!("clank vertices\t{clank_vertices}");
     println!("clank triangles\t{clank_triangles}");
+    println!(
+        "data tables\t{}\t(0x041083: {datatables_041083}, 0x042083: {datatables_042083})",
+        datatables_041083 + datatables_042083
+    );
+    println!("data table rows\t{datatable_rows}");
+    println!("data table cols\t{datatable_cols}");
+    println!("squeak samples\t{squeak_samples}\t(pcm bytes: {squeak_sample_bytes})");
+    println!(
+        "squeak streams\t{}\t(external: {squeak_streams_external}, inline: {squeak_streams_inline})",
+        squeak_streams_external + squeak_streams_inline
+    );
+    for (codec, count) in &squeak_stream_codecs {
+        println!("squeak stream codec\t{count}\t{codec}");
+    }
     Ok(())
 }

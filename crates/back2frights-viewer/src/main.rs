@@ -5,6 +5,7 @@ use std::{path::PathBuf, time::Instant};
 use back2frights_viewer::{
     CameraMode, CameraOptions, CollisionRenderMode, DEFAULT_HEIGHT, DEFAULT_PITCH_DEG,
     DEFAULT_WIDTH, DEFAULT_YAW_DEG, HunkSelector, LevelLoadOptions, SceneData, SceneSource,
+    cutscene::{CutscenePlayer, list_available_cutscenes},
     list_sources_from_packfile,
     material::DiagnosticMode,
     regions::{RegionRenderOptions, RegionVisibility},
@@ -147,6 +148,18 @@ struct Cli {
     /// Name of the skeletal animation clip to play on the selected single model
     #[arg(long, conflicts_with = "level")]
     clip: Option<String>,
+
+    /// List cutscenes available in the loaded level's `CutSceneDescriptionTable` and exit
+    #[arg(long, requires = "level")]
+    list_cutscenes: bool,
+
+    /// Play an in-engine cutscene by name (or pass `"auto"` for the first available cutscene in the level)
+    #[arg(long, requires = "level")]
+    cutscene: Option<String>,
+
+    /// Directory containing loose `pc/sound/*.raw` audio streams for live cutscene playback
+    #[arg(long)]
+    sound_dir: Option<PathBuf>,
 
     /// Render offscreen and write an RGBA8 PNG screenshot instead of opening a window
     #[arg(long)]
@@ -366,7 +379,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    let (mut scene, render_data, level_stats) = if cli.level {
+    let (mut scene, mut render_data, level_stats, level_hunks) = if cli.level {
         let options = LevelLoadOptions {
             primary,
             extra,
@@ -375,12 +388,28 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             trigger_regions: cli.trigger_regions,
             regions: cli.regions.clone(),
         };
-        let (scene, stats, render_data) = if cli.legacy_materials {
+        let (scene, stats, render_data, loaded_hunks) = if cli.legacy_materials {
             let (scene, stats) = SceneData::from_level_packfile(&cli.packfile, &options)?;
-            (scene, stats, SceneRenderData::default())
+            (scene, stats, SceneRenderData::default(), Vec::new())
         } else {
-            SceneData::from_level_packfile_with_states(&cli.packfile, &options)?
+            SceneData::from_level_packfile_with_states_and_hunks(&cli.packfile, &options)?
         };
+        if cli.list_cutscenes {
+            let cutscenes = list_available_cutscenes(&loaded_hunks)?;
+            println!("Cutscenes in '{}' ({}):", scene.model_name, cutscenes.len());
+            for cs in &cutscenes {
+                println!(
+                    "  {:28} camera={:24} shots={:2} dur={:6.2}s actors={} audio_hash=0x{:08x}",
+                    cs.name,
+                    cs.camera_model,
+                    cs.shot_count,
+                    cs.total_duration_sec,
+                    cs.actor_count,
+                    cs.audio_hash
+                );
+            }
+            return Ok(());
+        }
         eprintln!(
             "Loaded level '{}' (hunks={}, regions={}, region_models={}, placed_instances={}, unique_models={}, batches={}, textures={}, triggers={}, center={:?}, radius={:.3})",
             scene.model_name,
@@ -402,7 +431,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 stats.missing_models
             );
         }
-        (scene, render_data, Some(stats))
+        (scene, render_data, Some(stats), loaded_hunks)
     } else {
         let model_name = cli.model.as_deref();
         let (scene, render_data) = SceneData::load_from_sources(
@@ -425,7 +454,28 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             scene.center,
             scene.radius
         );
-        (scene, render_data, None)
+        (scene, render_data, None, Vec::new())
+    };
+
+    let mut cutscene_player = if let Some(cs_arg) = cli.cutscene.as_deref() {
+        let requested = (!cs_arg.eq_ignore_ascii_case("auto")).then_some(cs_arg);
+        let player = CutscenePlayer::from_level_hunks(
+            &level_hunks,
+            requested,
+            &mut scene,
+            &mut render_data,
+            !cli.legacy_materials,
+        )?;
+        eprintln!(
+            "Loaded cutscene '{}' (shots={}, duration={:.2}s, actors={})",
+            player.name(),
+            player.shot_count(),
+            player.total_duration_sec(),
+            player.actor_count(),
+        );
+        Some(player)
+    } else {
+        None
     };
 
     if !scene.missing_textures.is_empty() {
@@ -435,7 +485,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
-    let camera = Camera::from_options_with_orbit(&scene, &camera_options, &orbit);
+    let mut camera = Camera::from_options_with_orbit(&scene, &camera_options, &orbit);
     let diagnostic_mode = DiagnosticMode::from(cli.view);
     let SceneRenderData {
         materials,
@@ -499,6 +549,21 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     if let Some(skewing) = &skewing {
         skewing.apply_at_time(&mut scene, cli.time);
+    }
+    if let Some(cutscene) = &mut cutscene_player {
+        let (frame, cam_pose, _) = cutscene.apply_at_time(&mut scene, cli.time)?;
+        camera.set_cutscene_pose(Some(cam_pose));
+        eprintln!(
+            "Cutscene '{}' at t={:.2}s -> shot {} ('{}', local_t={:.2}s, eye={:?}, fwd={:?}, fade={:.2})",
+            cutscene.name(),
+            cli.time,
+            frame.shot_index + 1,
+            frame.clip_name,
+            frame.shot_time_sec,
+            cam_pose.eye,
+            cam_pose.forward,
+            frame.fade_alpha,
+        );
     }
 
     let collision_mode = if cli.collision_only {
@@ -589,6 +654,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 time_sec: cli.time,
                 animation,
                 skewing,
+                cutscene: cutscene_player,
+                sound_dir: cli.sound_dir.clone(),
                 regions: region_options,
                 lighting: lighting_options,
                 collision_mode,

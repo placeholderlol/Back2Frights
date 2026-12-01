@@ -3,7 +3,9 @@
 #![forbid(unsafe_code)]
 
 pub mod animation;
+pub mod audio;
 pub mod collision;
+pub mod cutscene;
 pub mod inspect;
 pub mod material;
 mod pc_material;
@@ -15,8 +17,8 @@ pub mod skewing;
 use std::io;
 
 use back2frights_packfile::assets::{
-    AnimationError, CollisionError, GraphicsError, HunkError, LightingError, ManifestResolveError,
-    PlacementError, RegionError,
+    AnimationError, AudioError, CollisionError, CutsceneError, DataTableError, GraphicsError,
+    HunkError, LightingError, ManifestResolveError, PlacementError, RegionError,
 };
 use thiserror::Error;
 
@@ -62,6 +64,12 @@ pub enum ViewerError {
 
     #[error("collision error: {0}")]
     Collision(#[from] CollisionError),
+    #[error("data table error: {0}")]
+    DataTable(#[from] DataTableError),
+    #[error("audio error: {0}")]
+    Audio(#[from] AudioError),
+    #[error("cutscene error: {0}")]
+    Cutscene(#[from] CutsceneError),
 
     #[error("I/O error: {0}")]
     Io(#[from] io::Error),

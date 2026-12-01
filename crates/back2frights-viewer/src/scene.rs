@@ -332,6 +332,9 @@ pub fn list_hunks_from_bytes(
     Ok(listing)
 }
 
+/// Tuple returned when loading a level together with its raw `.hnk` buffers for cutscene playback.
+pub type LoadedLevelWithHunks = (SceneData, LevelLoadStats, SceneRenderData, Vec<Vec<u8>>);
+
 impl SceneData {
     /// Load a `RenderModelTemplate` and all available textures from `Packfile.dat`.
     pub fn from_packfile(
@@ -407,7 +410,7 @@ impl SceneData {
         options: &LevelLoadOptions,
     ) -> Result<(Self, LevelLoadStats), ViewerError> {
         Self::load_level_packfile(packfile_path, options, false)
-            .map(|(scene, stats, _)| (scene, stats))
+            .map(|(scene, stats, _, _)| (scene, stats))
     }
 
     /// Load a level together with PC draw-state overrides keyed to the assembled batches.
@@ -416,13 +419,23 @@ impl SceneData {
         options: &LevelLoadOptions,
     ) -> Result<(Self, LevelLoadStats, SceneRenderData), ViewerError> {
         Self::load_level_packfile(packfile_path, options, true)
+            .map(|(scene, stats, data, _)| (scene, stats, data))
+    }
+
+    /// Load a level together with PC draw-state overrides and the raw loaded `.hnk` buffers
+    /// (used for cutscene discovery, skeleton cameras, and animated actors).
+    pub fn from_level_packfile_with_states_and_hunks(
+        packfile_path: impl AsRef<Path>,
+        options: &LevelLoadOptions,
+    ) -> Result<LoadedLevelWithHunks, ViewerError> {
+        Self::load_level_packfile(packfile_path, options, true)
     }
 
     fn load_level_packfile(
         packfile_path: impl AsRef<Path>,
         options: &LevelLoadOptions,
         use_pc_states: bool,
-    ) -> Result<(Self, LevelLoadStats, SceneRenderData), ViewerError> {
+    ) -> Result<LoadedLevelWithHunks, ViewerError> {
         let mut archive = Packfile::open(packfile_path)?;
         let locale = options.locale.as_deref();
         let resolved = resolve_sources(&mut archive, &options.primary, &options.extra, locale)?;
@@ -499,13 +512,124 @@ impl SceneData {
 
         let level_descriptor = load_level_descriptor(&mut archive, &scene_name);
         let refs: Vec<&[u8]> = buffers.iter().map(Vec::as_slice).collect();
-        Self::build_level_hunks_with_lighting(
+        let (scene, stats, render_data) = Self::build_level_hunks_with_lighting(
             &refs,
             &aliases,
             scene_name,
             use_pc_states,
             level_descriptor,
-        )
+        )?;
+        Ok((scene, stats, render_data, buffers))
+    }
+
+    /// Append a dedicated animated actor model (such as a cutscene actor) into this scene,
+    /// returning an [`AnimatedModel`] bound to its newly appended batches.
+    pub fn append_animated_model_from_hunk(
+        &mut self,
+        render_data: &mut SceneRenderData,
+        hunk_bytes: &[u8],
+        model_name: &str,
+        use_pc_states: bool,
+    ) -> Result<crate::animation::AnimatedModel, ViewerError> {
+        let mut texture_map: HashMap<String, usize> = self
+            .textures
+            .iter()
+            .enumerate()
+            .map(|(idx, tex)| (tex.name.to_ascii_lowercase(), idx))
+            .collect();
+        collect_textures(hunk_bytes, &mut self.textures, &mut texture_map)?;
+
+        let hunk = HunkFile::parse(hunk_bytes)?;
+        let mut found_model = None;
+        for resource in hunk.resources() {
+            let resource = resource?;
+            if resource.class == b"RenderModelTemplate"
+                && String::from_utf8_lossy(resource.name).eq_ignore_ascii_case(model_name)
+            {
+                let exact = String::from_utf8_lossy(resource.name).into_owned();
+                found_model = Some((exact, Model::parse(&resource)?));
+                break;
+            }
+        }
+        let (exact_name, model) =
+            found_model.ok_or_else(|| ViewerError::ModelNotFound(model_name.to_owned()))?;
+
+        let mut bindings = Vec::new();
+        let xform = InstanceTransform::from_row_major(&IDENTITY_TRANSFORM);
+        let mut dummy_min = [f32::INFINITY; 3];
+        let mut dummy_max = [f32::NEG_INFINITY; 3];
+
+        for (draw_idx, draw) in model.draws().iter().enumerate() {
+            for (batch_idx, batch) in draw.batches.iter().enumerate() {
+                let decoded = model.decode_batch_vertices(draw_idx, batch_idx)?;
+                if decoded.is_empty() {
+                    continue;
+                }
+                let material = &model.materials()[batch.material_index];
+                let texture_stem = material.diffuse_texture_stem();
+                let texture_index = texture_stem
+                    .and_then(|stem| texture_map.get(&stem.to_ascii_lowercase()).copied());
+                let diffuse_color = material.diffuse_color();
+
+                let scene_batch_index = self.batches.len();
+                let mut scene_batch = SceneBatch {
+                    draw_name: format!("{exact_name}::{}", draw.name),
+                    vertices: Vec::new(),
+                    indices: Vec::new(),
+                    diffuse_color,
+                    texture_index,
+                    texture_stem: texture_stem.map(str::to_owned),
+                    region_index: None,
+                };
+                append_geometry(
+                    &mut scene_batch,
+                    &decoded,
+                    &xform,
+                    &mut dummy_min,
+                    &mut dummy_max,
+                );
+                self.batches.push(scene_batch);
+
+                if use_pc_states {
+                    let secondary_index = material
+                        .texture_stem("glossTex")
+                        .or_else(|| material.texture_stem("reflectionTex"))
+                        .and_then(|stem| texture_map.get(&stem.to_ascii_lowercase()).copied());
+                    if let Some(pc_state) = PcDrawState::from_draw_and_material(
+                        draw,
+                        material,
+                        model.scene_link_offset() == 0,
+                        secondary_index,
+                    ) {
+                        render_data
+                            .materials
+                            .batch_overrides
+                            .insert(scene_batch_index, pc_state.material_state());
+                    }
+                    render_data.provenance.batches.push(vec![DrawSource {
+                        end_triangle: self.batches[scene_batch_index].indices.len() / 3,
+                        model: exact_name.clone(),
+                        instance_index: 0,
+                        draw: draw.name.to_owned(),
+                        draw_index: draw_idx,
+                        material_index: batch.material_index,
+                        effect: material.shader_name.to_owned(),
+                        technique: material.technique_name.map(str::to_owned),
+                        draw_flags: draw.flags as u16,
+                        draw_queue: draw.render_queue,
+                        cull_selector: draw.cull_selector(),
+                    }]);
+                }
+
+                bindings.push(AnimatedBatchBinding {
+                    draw_index: draw_idx,
+                    batch_index: batch_idx,
+                    scene_batch_index,
+                });
+            }
+        }
+
+        crate::animation::AnimatedModel::from_hunk_bytes(hunk_bytes.to_vec(), exact_name, bindings)
     }
 
     /// Assemble a level scene from raw in-memory `.hnk` buffers and optional `(original, alias)` pairs.

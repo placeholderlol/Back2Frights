@@ -129,6 +129,11 @@ CLI flags for collision and walk mode:
 - `--collision-only`: Render only `ClankBodyTemplate` collision meshes (hide visual geometry)
 - `--walk` (or `--camera walk`): Start in grounded collision-swept walk mode
 
+CLI flags for in-engine cutscenes and audio:
+- `--list-cutscenes`: List cutscenes available in the loaded level's `CutSceneDescriptionTable` (with shot count, duration, actor count, and audio hash)
+- `--cutscene <NAME>`: Play the named in-engine cutscene (or `"auto"` for the first available cutscene) with synchronized multi-actor skeletal animation and skeleton-driven camera; combine with `--time <SEC>` and `--screenshot <PNG>` for deterministic shot captures
+- `--sound-dir <PATH>`: Directory containing loose `pc/sound/*.raw` audio streams for live cutscene playback
+
 #### Orbit mode
 - **Left-mouse drag**: Orbit camera yaw and pitch
 - **Mouse wheel**: Zoom in / out

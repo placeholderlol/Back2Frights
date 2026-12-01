@@ -5,7 +5,7 @@
 ![Rust](https://img.shields.io/badge/Rust-native-orange?logo=rust)
 ![wgpu](https://img.shields.io/badge/Renderer-wgpu%20%2F%20Vulkan-blue)
 ![Packfile](https://img.shields.io/badge/Packfile%20Audit-1%2C603%20%2F%201%2C603-brightgreen)
-![Tests](https://img.shields.io/badge/Workspace%20Tests-84%20passing-brightgreen)
+![Tests](https://img.shields.io/badge/Workspace%20Tests-89%20passing-brightgreen)
 ![License](https://img.shields.io/badge/License-GPL--3.0--or--later-lightgrey)
 
 <p align="center">
@@ -29,7 +29,7 @@ Back2Frights has completed its **core classic 3D renderer, shader pipeline, and 
 | **1. Archive & Asset Pipeline** | ✅ Done | `██████████` 100% | `Packfile.dat` reader, FNV-1a lookup, `.files` chains, `.hnk` containers, RGBA8 texture decoding, `RenderModelTemplate`, `EntityPlacement`, `EntityTemplate` |
 | **2. Classic 3D Renderer & Shaders** | ✅ Done | `█████████░` 95% | Native `wgpu` Vulkan viewer, PC draw queues/blend/cull states, all 13 `.fxo` effects decoded, L2 SH + 3 dynamic lights, view-Z fog, skyboxes, `_Skewing` animated props, 6-plane frustum culling *(side-by-side frame parity & Windows build pending)* |
 | **3. World Systems** | ✅ Done | `██████████` 100% | Skeletal animation (`18,233` clips), region visibility triggers (`32` levels / `418` triggers), level lighting/fog, and `ClankBodyTemplate` collision (`2,553` bodies / `35,273` shapes / grounded walk physics) |
-| **4. Audio, Scripts & Gameplay** | 🚧 Next | `░░░░░░░░░░` 0% | `SqueakSample`/`SqueakStream` audio, `LiteScript`, `NavNetwork`, UI/fonts, player controls, saves, and Windows build verification |
+| **4. Audio, Scripts & Gameplay** | 🚧 Active | `███░░░░░░░` 25% | `TSEDataTable` (`565` tables), `SqueakSample`/`SqueakStream` (`32,054` audio assets), and real-time in-engine cutscenes (`E1Wow_GangIntro`, `E2L1_GangIntro`) working; `LiteScript`, `NavNetwork`, UI/fonts, player controls, and saves next |
 | **5. Enhanced Graphics (PBR / RT)** | 📋 Planned | `░░░░░░░░░░` 0% | Out of scope until classic renderer parity is established |
 | **6. Modding & 3D Level Editor** | 📋 Planned | `░░░░░░░░░░` 0% | Rhai scripting API, mod loading workflow, and integrated 3D level & campaign editor |
 
@@ -68,6 +68,8 @@ flowchart LR
 | `RenderModelTemplate` models | `6,604` (`70,606` batches, `17,153` materials, `18,233` anim clips) | Full draw/material/skin/skeleton parse |
 | `EntityPlacement` resources | `290 / 290` (`22,805` entities, `22,702` transforms, `6,993` `.scene` refs) | RH-to-D3D9 world transform verified |
 | `ClankBodyTemplate` collision | `2,553 / 2,553` (`35,273` shapes, `339,646` verts, `538,164` tris) | Full `0x043100`/`0x044100` parse + AABB check |
+| `TSEDataTable` data tables | `565 / 565` (`83,617` rows, `4,907` columns) | Cutscene, actor & subtitle tables parsed |
+| `SqueakSample` / `SqueakStream` audio | `32,054 / 32,054` (`12,564` PCM samples, `19,490` streams) | `WAVEFORMATEXTENSIBLE`, `SPEX`/`VORB`/`RAWI` |
 
 </details>
 

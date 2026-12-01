@@ -139,6 +139,27 @@ impl AnimatedModel {
         self.time_sec = if time_sec.is_finite() { time_sec } else { 0.0 };
     }
 
+    pub fn set_mode(&mut self, mode: PlaybackMode) {
+        self.mode = mode;
+    }
+
+    pub fn has_clip(&self, name: &str) -> bool {
+        self.clips
+            .iter()
+            .any(|clip| clip.name.eq_ignore_ascii_case(name))
+    }
+
+    /// Collapse all vertices belonging to this model so it is hidden during shots without a clip.
+    pub fn hide_in_scene(&self, scene: &mut SceneData) {
+        for &batch_idx in &self.scene_batches {
+            if let Some(batch) = scene.batches.get_mut(batch_idx) {
+                for v in &mut batch.vertices {
+                    v.position = [0.0; 3];
+                }
+            }
+        }
+    }
+
     pub fn animated_scene_batches(&self) -> &[usize] {
         &self.scene_batches
     }

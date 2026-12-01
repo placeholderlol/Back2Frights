@@ -13,3 +13,6 @@ Label inferred fields and open questions. Include the observations that support 
 - [PC Level regions and area triggers](pc-regions.md)
 - [PC RenderTextureSet](pc-texture.md)
 - [PC RenderModelTemplate and embedded clip directory](pc-model.md)
+- [PC TSEDataTable](pc-datatable.md)
+- [PC SqueakSample and SqueakStream audio](pc-audio.md)
+- [PC In-Engine Cutscenes (`EntityCutSceneManager`)](pc-cutscene.md)
