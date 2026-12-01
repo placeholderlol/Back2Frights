@@ -13,8 +13,9 @@ mod texture_decode;
 
 pub use animation::{
     AnimationClipData, AnimationError, AnimationEvaluator, AnimationEvent, AnimationKeyframe,
-    AnimationTrack, PlaybackMode, SkeletonPose, SkinnedVertex, TrackChannelMask,
-    evaluate_skeleton_pose, parse_animation_clip, skin_batch_vertices,
+    AnimationTrack, DefaultAnimationEvaluator, PlaybackMode, SkeletonPose, SkinnedVertex,
+    TrackChannelMask, evaluate_skeleton_pose, parse_all_animation_clips, parse_animation_clip,
+    skin_batch_vertices, wrap_clip_time,
 };
 pub use collision::{
     ClankBody, ClankChunkVersion, ClankShape, ColliderInstance, CollisionError, CollisionQuery,
@@ -36,7 +37,7 @@ pub use lighting::{
 };
 pub use model::{
     Attachment, DecodedVertex, DrawBatch, DrawRecord, Material, MaterialParam, MaterialParamValue,
-    Model, PrimitiveType, SkinData,
+    Model, NodeHashEntry, PrimitiveType, SkinData,
 };
 pub use placement::{
     EntityLink, EntityPlacement, EntityProperty, EntityRecord, EntityRef, PlacementError,

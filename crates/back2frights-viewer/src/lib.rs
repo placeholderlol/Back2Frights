@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod animation;
 pub mod inspect;
 pub mod material;
 mod pc_material;
@@ -73,6 +74,9 @@ pub enum ViewerError {
 
     #[error("model '{0}' not found in loaded hunk")]
     ModelNotFound(String),
+
+    #[error("animation clip '{clip}' not found on model '{model}'")]
+    ClipNotFound { clip: String, model: String },
 
     #[error("model '{0}' contains no renderable vertices")]
     EmptyModel(String),

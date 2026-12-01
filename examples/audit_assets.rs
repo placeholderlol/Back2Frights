@@ -2,7 +2,10 @@ use std::{collections::BTreeMap, error::Error, io};
 
 use back2frights_packfile::{
     Packfile,
-    assets::{AnimationClips, EntityPlacement, HunkFile, Manifest, MeshBuffers, Model, Texture2d},
+    assets::{
+        AnimationClips, EntityPlacement, HunkFile, Manifest, MeshBuffers, Model, PlaybackMode,
+        Texture2d, evaluate_skeleton_pose, parse_animation_clip, skin_batch_vertices,
+    },
 };
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -17,6 +20,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut textures = BTreeMap::new();
     let mut mesh_buffers = 0;
     let mut animation_clips = 0;
+    let mut animation_tracks = 0;
+    let mut animation_events = 0;
+    let mut unresolved_tracks = 0;
+    let mut channel_mask_counts = BTreeMap::<u32, usize>::new();
+    let mut evaluated_masks = BTreeMap::<u32, usize>::new();
     let mut models = 0;
     let mut rigid_draws = 0;
     let mut skinned_draws = 0;
@@ -61,6 +69,87 @@ fn main() -> Result<(), Box<dyn Error>> {
                             animation_clips += clips.clips().len();
                             let model = Model::parse(&resource).map_err(graphics_error)?;
                             models += 1;
+                            for clip_index in 0..clips.clips().len() {
+                                let clip = parse_animation_clip(&resource, clip_index).map_err(
+                                    |error| {
+                                        let name = String::from_utf8_lossy(resource.name);
+                                        io::Error::other(format!(
+                                            "entry {} {name} clip {clip_index}: {error}",
+                                            entry.index
+                                        ))
+                                    },
+                                )?;
+                                animation_tracks += clip.tracks.len();
+                                animation_events += clip.events.len();
+                                let mut need_eval = false;
+                                for track in &clip.tracks {
+                                    if track.node_index.is_none() {
+                                        unresolved_tracks += 1;
+                                    }
+                                    let mask = track.channel_mask.raw();
+                                    let count = channel_mask_counts.entry(mask).or_insert(0);
+                                    *count += 1;
+                                    if !evaluated_masks.contains_key(&mask) {
+                                        need_eval = true;
+                                    }
+                                }
+                                let pose_mid = evaluate_skeleton_pose(
+                                    &model,
+                                    &clip,
+                                    clip.duration_sec * 0.5,
+                                    PlaybackMode::Loop,
+                                )
+                                .map_err(|error| {
+                                    let name = String::from_utf8_lossy(resource.name);
+                                    io::Error::other(format!(
+                                        "entry {} {name} clip {clip_index} eval: {error}",
+                                        entry.index
+                                    ))
+                                })?;
+                                assert_eq!(
+                                    pose_mid.node_world.len(),
+                                    model.node_local_matrices().len()
+                                );
+                                if need_eval {
+                                    for (t, mode) in [
+                                        (0.0, PlaybackMode::Clamp),
+                                        (clip.duration_sec, PlaybackMode::Clamp),
+                                        (clip.duration_sec * 1.25, PlaybackMode::Loop),
+                                    ] {
+                                        let pose = evaluate_skeleton_pose(&model, &clip, t, mode)
+                                            .map_err(|error| {
+                                            let name = String::from_utf8_lossy(resource.name);
+                                            io::Error::other(format!(
+                                                "entry {} {name} clip {clip_index} sample: {error}",
+                                                entry.index
+                                            ))
+                                        })?;
+                                        if let Some((draw_idx, draw)) = model
+                                            .draws()
+                                            .iter()
+                                            .enumerate()
+                                            .find(|(_, d)| !d.batches.is_empty())
+                                        {
+                                            skin_batch_vertices(&model, draw_idx, 0, &pose).map_err(
+                                                |error| {
+                                                    let name =
+                                                        String::from_utf8_lossy(resource.name);
+                                                    io::Error::other(format!(
+                                                        "entry {} {name} draw {draw_idx} skin: {error}",
+                                                        entry.index
+                                                    ))
+                                                },
+                                            )?;
+                                            let _ = draw;
+                                        }
+                                    }
+                                    for track in &clip.tracks {
+                                        *evaluated_masks
+                                            .entry(track.channel_mask.raw())
+                                            .or_insert(0) += 1;
+                                    }
+                                }
+                            }
                             for draw in model.draws() {
                                 if draw.is_skinned() {
                                     skinned_draws += 1;
@@ -117,6 +206,21 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     println!("mesh buffer pairs\t{mesh_buffers}");
     println!("animation clips\t{animation_clips}");
+    println!("animation tracks\t{animation_tracks}");
+    println!("animation events\t{animation_events}");
+    println!("unresolved animation tracks\t{unresolved_tracks}");
+    for (mask, count) in &channel_mask_counts {
+        println!("animation channel mask\t{count}\t{mask:#x}");
+    }
+    assert_eq!(
+        unresolved_tracks, 0,
+        "expected all animation tracks to resolve to a skeleton node"
+    );
+    assert_eq!(
+        evaluated_masks.keys().copied().collect::<Vec<_>>(),
+        vec![1, 3, 6, 7, 8, 10, 14],
+        "expected sample pose evaluation across all 7 channel masks"
+    );
     println!("models\t{models}");
     println!("rigid draws\t{rigid_draws}");
     println!("skinned draws\t{skinned_draws}");

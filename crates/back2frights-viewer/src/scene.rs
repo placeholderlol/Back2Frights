@@ -14,7 +14,12 @@ use back2frights_packfile::{
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat3, Mat4, Vec3, Vec4};
 
-use crate::{ViewerError, material::MaterialSettings, pc_material::PcDrawState};
+use crate::{
+    ViewerError,
+    animation::{AnimatedBatchBinding, AnimatedModel},
+    material::MaterialSettings,
+    pc_material::PcDrawState,
+};
 
 const MAX_HUNK_BYTES: usize = 128 * 1024 * 1024;
 
@@ -189,6 +194,8 @@ pub struct SceneData {
 pub struct SceneRenderData {
     pub materials: MaterialSettings,
     pub provenance: SceneProvenance,
+    pub animation: Option<AnimatedModel>,
+    batch_bindings: Vec<AnimatedBatchBinding>,
 }
 
 /// Source information for the triangles contributed by each original batch.
@@ -360,7 +367,8 @@ impl SceneData {
         Self::load_from_sources(packfile_path, primary, extra, locale, model_name, true)
     }
 
-    fn load_from_sources(
+    /// Load a single model together with optional PC draw-state overrides and skeletal animation data.
+    pub fn load_from_sources(
         packfile_path: impl AsRef<Path>,
         primary: &SceneSource,
         extra: &[SceneSource],
@@ -370,10 +378,19 @@ impl SceneData {
     ) -> Result<(Self, SceneRenderData), ViewerError> {
         let mut archive = Packfile::open(packfile_path)?;
         let resolved = resolve_sources(&mut archive, primary, extra, locale)?;
-        let buffers = read_entries(&mut archive, &resolved.entries)?;
+        let mut buffers = read_entries(&mut archive, &resolved.entries)?;
         let refs: Vec<&[u8]> = buffers.iter().map(Vec::as_slice).collect();
         let (first, rest) = refs.split_first().ok_or(ViewerError::NoRenderableModel)?;
-        Self::build_from_hunks(first, rest, model_name, use_pc_states)
+        let (scene, mut render_data) =
+            Self::build_from_hunks(first, rest, model_name, use_pc_states)?;
+        let primary_hunk = buffers.remove(0);
+        let bindings = std::mem::take(&mut render_data.batch_bindings);
+        render_data.animation = Some(AnimatedModel::from_hunk_bytes(
+            primary_hunk,
+            scene.model_name.clone(),
+            bindings,
+        )?);
+        Ok((scene, render_data))
     }
 
     /// Load a full level or region scene from `Packfile.dat` using manifests, hunks, and `EntityPlacement`.
@@ -755,6 +772,13 @@ impl SceneData {
                         &mut bounds_min,
                         &mut bounds_max,
                     );
+                    if instances.len() == 1 {
+                        render_data.batch_bindings.push(AnimatedBatchBinding {
+                            draw_index: draw_idx,
+                            batch_index: batch_idx,
+                            scene_batch_index: target_idx,
+                        });
+                    }
                     if use_pc_states {
                         render_data.provenance.batches[target_idx].push(DrawSource {
                             end_triangle: batches[target_idx].indices.len() / 3,
