@@ -72,6 +72,16 @@ pub fn pick_scene(
     origin: [f32; 3],
     direction: [f32; 3],
 ) -> Option<SceneHit<'_>> {
+    pick_scene_filtered(scene, origin, direction, |_, _| true)
+}
+
+/// Find the closest indexed triangle hit by the ray across batches matching `is_batch_visible`.
+pub fn pick_scene_filtered<'a>(
+    scene: &'a SceneData,
+    origin: [f32; 3],
+    direction: [f32; 3],
+    is_batch_visible: impl Fn(usize, &crate::scene::SceneBatch) -> bool,
+) -> Option<SceneHit<'a>> {
     // Use f64 to keep arithmetic finite over the full range of f32 coordinates.
     let origin = Vec3::from_array(origin).as_dvec3();
     let direction = Vec3::from_array(direction).as_dvec3();
@@ -83,6 +93,9 @@ pub fn pick_scene(
     let mut nearest = None;
     let mut nearest_distance = f64::INFINITY;
     for (batch_index, batch) in scene.batches.iter().enumerate() {
+        if !is_batch_visible(batch_index, batch) {
+            continue;
+        }
         let (triangles, _) = batch.indices.as_chunks::<3>();
         for (triangle_index, &[a, b, c]) in triangles.iter().enumerate() {
             let (Some(a), Some(b), Some(c)) = (

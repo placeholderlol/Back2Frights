@@ -838,3 +838,200 @@ fn from_level_hunk_bytes_places_models_and_renders_offscreen() {
         "expected right placed instance pixels, got {right_non_bg}"
     );
 }
+
+#[test]
+fn offscreen_region_filtering_and_trigger_wireframes() {
+    use back2frights_packfile::assets::{
+        AreaTriggerVolume, LevelRegionSpec, RegionAction, RegionGraph, TriggerEvent,
+        TriggerRegionLink,
+    };
+    use back2frights_viewer::{
+        GpuVertex, SceneBatch,
+        material::{DiagnosticMode, MaterialSettings},
+        regions::RegionRenderOptions,
+        renderer::render_offscreen_with_region_options,
+    };
+
+    let make_quad_batch = |x: f32, color: [f32; 4], region_index: Option<usize>| {
+        let vertices = [(-1.2_f32, -1.2_f32), (1.2, -1.2), (1.2, 1.2), (-1.2, 1.2)]
+            .map(|(dx, dy)| GpuVertex {
+                position: [x + dx, dy, 0.0],
+                normal: [0.0, 0.0, -1.0],
+                uv: [0.5, 0.5],
+                color,
+            })
+            .to_vec();
+        SceneBatch {
+            draw_name: format!("region_{region_index:?}"),
+            vertices,
+            indices: vec![0, 1, 2, 0, 2, 3],
+            diffuse_color: [1.0; 4],
+            texture_index: None,
+            texture_stem: None,
+            region_index,
+        }
+    };
+
+    // Trigger around (0, 0, -10) with half-extents (2, 2, 2) loads region 1.
+    let trig_xform = [
+        1.0, 0.0, 0.0, 0.0, //
+        0.0, 1.0, 0.0, 0.0, //
+        0.0, 0.0, 1.0, 0.0, //
+        0.0, 0.0, -10.0, 1.0, //
+    ];
+    let inv_trig_xform = [
+        1.0, 0.0, 0.0, 0.0, //
+        0.0, 1.0, 0.0, 0.0, //
+        0.0, 0.0, 1.0, 0.0, //
+        0.0, 0.0, 10.0, 1.0, //
+    ];
+    let graph = RegionGraph {
+        first_region: Some(0),
+        startup_regions: Vec::new(),
+        regions: vec![
+            LevelRegionSpec {
+                entity_index: 0,
+                filename: "Reg0".to_owned(),
+                placement_set_filename: None,
+                create_physics: true,
+                can_start_in: true,
+                first_load_region: false,
+            },
+            LevelRegionSpec {
+                entity_index: 1,
+                filename: "Reg1".to_owned(),
+                placement_set_filename: None,
+                create_physics: true,
+                can_start_in: false,
+                first_load_region: false,
+            },
+        ],
+        triggers: vec![AreaTriggerVolume {
+            entity_index: 2,
+            active: true,
+            loop_count: 0,
+            loop_count_type: 0,
+            transform_d3d9: trig_xform,
+            inv_transform_d3d9: inv_trig_xform,
+            half_extents: [2.0, 2.0, 2.0],
+            links: vec![TriggerRegionLink {
+                event: TriggerEvent::Enter,
+                region_index: 1,
+                action: RegionAction::Load,
+            }],
+        }],
+    };
+    let scene = SceneData {
+        model_name: "RegionRenderFixture".to_owned(),
+        batches: vec![
+            make_quad_batch(-5.0, [1.0, 0.0, 0.0, 1.0], Some(0)),
+            make_quad_batch(5.0, [0.0, 1.0, 0.0, 1.0], Some(1)),
+            make_quad_batch(0.0, [0.0, 0.0, 1.0, 1.0], None),
+        ],
+        textures: Vec::new(),
+        bounds_min: [-6.5, -1.5, -12.0],
+        bounds_max: [6.5, 1.5, 1.0],
+        center: [0.0, 0.0, -5.0],
+        radius: 8.0,
+        missing_textures: Vec::new(),
+        region_graph: Some(graph),
+        region_names: vec!["Reg0".to_owned(), "Reg1".to_owned()],
+        scene_lighting: None,
+        collision_world: None,
+    };
+
+    let width = 256;
+    let height = 128;
+    let cam_outside = Camera::from_options(
+        &scene,
+        &CameraOptions {
+            mode: CameraMode::FreeFly,
+            yaw_deg: 0.0,
+            pitch_deg: 0.0,
+            eye: Some([0.0, 0.0, -14.0]),
+            move_speed: None,
+        },
+    );
+    let (rgba_outside, _) = render_offscreen_with_region_options(
+        &scene,
+        width,
+        height,
+        &cam_outside,
+        &MaterialSettings::default(),
+        DiagnosticMode::Unlit,
+        0.0,
+        &RegionRenderOptions {
+            trigger_regions: true,
+            explicit_regions: Vec::new(),
+            show_triggers: false,
+        },
+    )
+    .expect("render outside trigger");
+    let bg = pixel_at(&rgba_outside, width, 0, 0);
+    let right_non_bg = |rgba: &[u8]| {
+        (0..height)
+            .flat_map(|y| (160..width).map(move |x| (x, y)))
+            .filter(|&(x, y)| pixel_at(rgba, width, x, y) != bg)
+            .count()
+    };
+    let left_non_bg = |rgba: &[u8]| {
+        (0..height)
+            .flat_map(|y| (0..96).map(move |x| (x, y)))
+            .filter(|&(x, y)| pixel_at(rgba, width, x, y) != bg)
+            .count()
+    };
+
+    // Left quad (Reg0) and center quad (root None) visible; right quad (Reg1) hidden.
+    assert!(left_non_bg(&rgba_outside) > 50);
+    assert_ne!(pixel_at(&rgba_outside, width, width / 2, height / 2), bg);
+    assert_eq!(right_non_bg(&rgba_outside), 0);
+
+    // Move camera inside trigger at z=-10: Reg1 becomes visible.
+    let cam_inside = Camera::from_options(
+        &scene,
+        &CameraOptions {
+            mode: CameraMode::FreeFly,
+            yaw_deg: 0.0,
+            pitch_deg: 0.0,
+            eye: Some([0.0, 0.0, -10.0]),
+            move_speed: None,
+        },
+    );
+    let (rgba_inside, _) = render_offscreen_with_region_options(
+        &scene,
+        width,
+        height,
+        &cam_inside,
+        &MaterialSettings::default(),
+        DiagnosticMode::Unlit,
+        0.0,
+        &RegionRenderOptions {
+            trigger_regions: true,
+            explicit_regions: Vec::new(),
+            show_triggers: false,
+        },
+    )
+    .expect("render inside trigger");
+    assert!(right_non_bg(&rgba_inside) > 50);
+
+    // Render outside trigger WITH --show-triggers: green wireframe lines appear over background.
+    let (rgba_wire, _) = render_offscreen_with_region_options(
+        &scene,
+        width,
+        height,
+        &cam_outside,
+        &MaterialSettings::default(),
+        DiagnosticMode::Unlit,
+        0.0,
+        &RegionRenderOptions {
+            trigger_regions: true,
+            explicit_regions: Vec::new(),
+            show_triggers: true,
+        },
+    )
+    .expect("render with trigger wireframes");
+    assert_ne!(
+        rgba_outside, rgba_wire,
+        "expected trigger wireframe overlay to draw visible lines"
+    );
+}

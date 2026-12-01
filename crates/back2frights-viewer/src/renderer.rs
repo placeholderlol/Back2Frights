@@ -22,11 +22,12 @@ use winit::{
 use crate::{
     ViewerError,
     animation::AnimatedModel,
-    inspect::{SceneHit, pick_scene},
+    inspect::{SceneHit, pick_scene, pick_scene_filtered},
     material::{
         AddressMode, CullMode, DepthTest, DiagnosticMode, FilterMode, MaterialMode,
         MaterialSettings, MaterialState, SamplerSettings, ShaderTechnique,
     },
+    regions::{RegionRenderOptions, RegionVisibility, build_trigger_wireframe_vertices},
     scene::{GpuVertex, LevelLoadStats, SceneBatch, SceneData, SceneProvenance, SceneTexture},
 };
 
@@ -576,6 +577,7 @@ struct GpuBatch {
     pipeline: PipelineKey,
     material_binding: usize,
     center: Vec3,
+    region_index: Option<usize>,
 }
 
 fn material_blend(mode: MaterialMode) -> Option<wgpu::BlendState> {
@@ -659,6 +661,8 @@ struct GpuRenderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
     pipelines: HashMap<PipelineKey, wgpu::RenderPipeline>,
+    wireframe_pipeline: wgpu::RenderPipeline,
+    trigger_wireframe_vb: Option<(wgpu::Buffer, u32)>,
     material_bindings: Vec<wgpu::BindGroup>,
     frame_uniform_buffer: wgpu::Buffer,
     frame_bind_group: wgpu::BindGroup,
@@ -815,6 +819,52 @@ impl GpuRenderer {
             })
         };
 
+        let wireframe_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("wireframe-pipeline-layout"),
+                bind_group_layouts: &[&frame_bind_group_layout],
+                push_constant_ranges: &[],
+            });
+        let wireframe_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("trigger-wireframe-pipeline"),
+            layout: Some(&wireframe_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_wireframe"),
+                buffers: &vertex_layouts,
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_wireframe"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: color_format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::LineList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                unclipped_depth: false,
+                conservative: false,
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: false,
+                depth_compare: wgpu::CompareFunction::LessEqual,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
         let initial_uniforms = FrameUniforms {
             view_proj: Mat4::IDENTITY.to_cols_array_2d(),
             camera_pos: [0.0, 0.0, 1.0, 1.0],
@@ -969,6 +1019,7 @@ impl GpuRenderer {
                     pipeline,
                     material_binding,
                     center,
+                    region_index: batch.region_index,
                 }
             })
             .collect();
@@ -977,6 +1028,8 @@ impl GpuRenderer {
             device,
             queue,
             pipelines,
+            wireframe_pipeline,
+            trigger_wireframe_vb: None,
             material_bindings,
             frame_uniform_buffer,
             frame_bind_group,
@@ -986,6 +1039,38 @@ impl GpuRenderer {
             texture_bytes,
             has_animated_materials,
         }
+    }
+
+    fn update_trigger_wireframes(&mut self, scene: &SceneData, visibility: &RegionVisibility) {
+        let Some(graph) = &scene.region_graph else {
+            self.trigger_wireframe_vb = None;
+            return;
+        };
+        if graph.triggers.is_empty() {
+            self.trigger_wireframe_vb = None;
+            return;
+        }
+        let vertices = build_trigger_wireframe_vertices(
+            graph,
+            visibility.active_triggers(),
+            visibility.inside_triggers(),
+        );
+        let vertex_count = vertices.len() as u32;
+        if let Some((buf, count)) = &mut self.trigger_wireframe_vb
+            && *count == vertex_count
+        {
+            self.queue
+                .write_buffer(buf, 0, bytemuck::cast_slice(&vertices));
+            return;
+        }
+        let buffer = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("trigger-wireframe-vb"),
+                contents: bytemuck::cast_slice(&vertices),
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            });
+        self.trigger_wireframe_vb = Some((buffer, vertex_count));
     }
 
     fn pipeline_count(&self) -> usize {
@@ -1024,6 +1109,8 @@ impl GpuRenderer {
         [width, height]: [u32; 2],
         diagnostic: DiagnosticMode,
         time_sec: f32,
+        visibility: &RegionVisibility,
+        show_triggers: bool,
     ) {
         let forward = camera.forward();
         let eye = camera.eye();
@@ -1039,7 +1126,14 @@ impl GpuRenderer {
         let mut uniforms = camera.uniforms(width, height);
         uniforms.diagnostic = diagnostic as u32;
         uniforms.time_sec = if time_sec.is_finite() { time_sec } else { 0.0 };
-        self.encode_pass(encoder, color_view, depth_view, &uniforms);
+        self.encode_pass(
+            encoder,
+            color_view,
+            depth_view,
+            &uniforms,
+            visibility,
+            show_triggers,
+        );
     }
 
     fn encode_pass(
@@ -1048,6 +1142,8 @@ impl GpuRenderer {
         color_view: &wgpu::TextureView,
         depth_view: &wgpu::TextureView,
         uniforms: &FrameUniforms,
+        visibility: &RegionVisibility,
+        show_triggers: bool,
     ) {
         self.queue
             .write_buffer(&self.frame_uniform_buffer, 0, bytemuck::bytes_of(uniforms));
@@ -1086,6 +1182,9 @@ impl GpuRenderer {
         });
         for index in indices {
             let batch = &self.batches[index];
+            if !visibility.is_batch_visible(batch.region_index) {
+                continue;
+            }
             if current_pipeline != Some(batch.pipeline) {
                 pass.set_pipeline(&self.pipelines[&batch.pipeline]);
                 current_pipeline = Some(batch.pipeline);
@@ -1098,6 +1197,12 @@ impl GpuRenderer {
             pass.set_index_buffer(batch.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
             let instance = index as u32;
             pass.draw_indexed(0..batch.index_count, 0, instance..instance + 1);
+        }
+
+        if show_triggers && let Some((vb, vertex_count)) = &self.trigger_wireframe_vb {
+            pass.set_pipeline(&self.wireframe_pipeline);
+            pass.set_vertex_buffer(0, vb.slice(..));
+            pass.draw(0..*vertex_count, 0..1);
         }
     }
 }
@@ -1233,9 +1338,35 @@ pub fn render_offscreen_with_stats_at_time(
     diagnostic: DiagnosticMode,
     time_sec: f32,
 ) -> Result<(Vec<u8>, RenderStats), ViewerError> {
+    render_offscreen_with_region_options(
+        scene,
+        width,
+        height,
+        camera,
+        materials,
+        diagnostic,
+        time_sec,
+        &RegionRenderOptions::default(),
+    )
+}
+
+/// Render offscreen with regional visibility filtering and optional trigger wireframes.
+#[allow(clippy::too_many_arguments)]
+pub fn render_offscreen_with_region_options(
+    scene: &SceneData,
+    width: u32,
+    height: u32,
+    camera: &Camera,
+    materials: &MaterialSettings,
+    diagnostic: DiagnosticMode,
+    time_sec: f32,
+    region_options: &RegionRenderOptions,
+) -> Result<(Vec<u8>, RenderStats), ViewerError> {
     if width == 0 || height == 0 {
         return Err(ViewerError::InvalidDimensions { width, height });
     }
+    let visibility =
+        RegionVisibility::from_scene_and_options(scene, region_options, camera.eye().to_array())?;
 
     let (_instance, adapter) = create_instance_and_adapter(None)?;
     let (device, queue) = pollster::block_on(adapter.request_device(
@@ -1251,6 +1382,9 @@ pub fn render_offscreen_with_stats_at_time(
     let color_format = wgpu::TextureFormat::Rgba8UnormSrgb;
     let mut renderer =
         GpuRenderer::new_with_materials(device, queue, scene, color_format, materials);
+    if region_options.show_triggers {
+        renderer.update_trigger_wireframes(scene, &visibility);
+    }
 
     let color_tex = renderer.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("offscreen-color"),
@@ -1294,6 +1428,8 @@ pub fn render_offscreen_with_stats_at_time(
         [width, height],
         diagnostic,
         time_sec,
+        &visibility,
+        region_options.show_triggers,
     );
     encoder.copy_texture_to_buffer(
         wgpu::TexelCopyTextureInfo {
@@ -1430,6 +1566,7 @@ pub struct WindowOptions {
     pub level_stats: Option<LevelLoadStats>,
     pub time_sec: f32,
     pub animation: Option<AnimatedModel>,
+    pub regions: RegionRenderOptions,
 }
 
 /// Open an interactive native window with custom camera and diagnostic settings.
@@ -1449,15 +1586,16 @@ pub fn run_window_with_render_options(
     }
 
     let event_loop = EventLoop::new()?;
-    let mut app = ViewerApp::new(scene, width, height, options);
+    let mut app = ViewerApp::new(scene, width, height, options)?;
     event_loop.run_app(&mut app)?;
     if let (Some(diagnostics), Some(state)) = (&mut app.diagnostics, &app.state) {
         diagnostics.report(
             state,
-            &app.scene.model_name,
+            &app.scene,
             &app.camera,
             app.diagnostic_mode,
             app.level_stats,
+            &app.region_visibility,
         );
     }
     if let Some(err) = app.fatal_error {
@@ -1486,14 +1624,26 @@ pub struct SceneCounts {
 impl SceneCounts {
     /// Count submitted scene geometry, before GPU clipping and culling.
     pub fn from_scene(scene: &SceneData) -> Self {
+        Self::from_scene_with_visibility(scene, &RegionVisibility::All)
+    }
+
+    /// Count submitted scene geometry filtered by `visibility`.
+    pub fn from_scene_with_visibility(scene: &SceneData, visibility: &RegionVisibility) -> Self {
+        let mut draws = 0usize;
+        let mut triangles = 0usize;
+        let mut vertices = 0usize;
+        for batch in &scene.batches {
+            if !visibility.is_batch_visible(batch.region_index) {
+                continue;
+            }
+            draws += 1;
+            triangles += batch.indices.len() / 3;
+            vertices += batch.vertices.len();
+        }
         Self {
-            draws: scene.batches.len(),
-            triangles: scene
-                .batches
-                .iter()
-                .map(|batch| batch.indices.len() / 3)
-                .sum(),
-            vertices: scene.batches.iter().map(|batch| batch.vertices.len()).sum(),
+            draws,
+            triangles,
+            vertices,
             textures: scene.textures.len(),
         }
     }
@@ -1545,14 +1695,12 @@ struct FrameReport {
 }
 
 struct WindowDiagnostics {
-    scene: SceneCounts,
     timing: FrameTiming,
 }
 
 impl WindowDiagnostics {
-    fn new(scene: &SceneData) -> Self {
+    fn new(_scene: &SceneData) -> Self {
         Self {
-            scene: SceneCounts::from_scene(scene),
             timing: FrameTiming::default(),
         }
     }
@@ -1560,10 +1708,11 @@ impl WindowDiagnostics {
     fn report(
         &mut self,
         state: &WindowState,
-        name: &str,
+        scene: &SceneData,
         camera: &Camera,
         diagnostic: DiagnosticMode,
         level_stats: Option<&LevelLoadStats>,
+        region_visibility: &RegionVisibility,
     ) {
         let Some(report) = self.timing.take_report() else {
             return;
@@ -1579,7 +1728,8 @@ impl WindowDiagnostics {
             triangles,
             vertices,
             textures,
-        } = self.scene;
+        } = SceneCounts::from_scene_with_visibility(scene, region_visibility);
+        let name = &scene.model_name;
         let [x, y, z] = camera.eye().to_array();
         let mode = camera.mode();
         let diagnostic = diagnostic.name();
@@ -1590,10 +1740,19 @@ impl WindowDiagnostics {
         let uploaded = state.renderer.uploaded_textures;
         let texture_bytes = state.renderer.texture_bytes;
         let level = level_stats.map_or_else(String::new, |level| {
-            format!(
-                " regions={} placed_instances={}",
-                level.regions_loaded, level.placed_instances
-            )
+            let total_regions = scene.region_names.len();
+            if total_regions > 0 && region_visibility.active_regions().is_some() {
+                let active = region_visibility.active_region_count(total_regions);
+                format!(
+                    " regions={active}/{total_regions} (loaded={}) placed_instances={}",
+                    level.regions_loaded, level.placed_instances
+                )
+            } else {
+                format!(
+                    " regions={} placed_instances={}",
+                    level.regions_loaded, level.placed_instances
+                )
+            }
         });
         eprintln!(
             "Viewer frames={} fps={fps} frame_ms={frame_ms} cpu_render_ms={:.2} view={diagnostic} viewport={width}x{height} draws={draws} triangles={triangles} vertices={vertices} textures={textures} uploaded_textures={uploaded} texture_bytes={texture_bytes} pipelines={pipelines} material_bindings={material_bindings}{level} camera={mode:?} eye=({x:.3},{y:.3},{z:.3}) yaw={yaw:.2} pitch={pitch:.2}",
@@ -1624,15 +1783,27 @@ struct ViewerApp<'options> {
     diagnostic_mode: DiagnosticMode,
     elapsed_time: f32,
     animation: Option<AnimatedModel>,
+    region_visibility: RegionVisibility,
+    show_triggers: bool,
     state: Option<WindowState>,
     fatal_error: Option<ViewerError>,
 }
 
 impl<'options> ViewerApp<'options> {
-    fn new(scene: SceneData, width: u32, height: u32, options: &'options WindowOptions) -> Self {
+    fn new(
+        scene: SceneData,
+        width: u32,
+        height: u32,
+        options: &'options WindowOptions,
+    ) -> Result<Self, ViewerError> {
         let camera = Camera::from_options_with_orbit(&scene, &options.camera, &options.orbit);
+        let region_visibility = RegionVisibility::from_scene_and_options(
+            &scene,
+            &options.regions,
+            camera.eye().to_array(),
+        )?;
         let diagnostics = options.diagnostics.then(|| WindowDiagnostics::new(&scene));
-        Self {
+        Ok(Self {
             scene,
             width,
             height,
@@ -1655,9 +1826,11 @@ impl<'options> ViewerApp<'options> {
                 0.0
             },
             animation: options.animation.clone(),
+            region_visibility,
+            show_triggers: options.regions.show_triggers,
             state: None,
             fatal_error: None,
-        }
+        })
     }
 
     fn is_dragging(&self) -> bool {
@@ -1713,13 +1886,16 @@ impl<'options> ViewerApp<'options> {
         surface.configure(&device, &config);
 
         let depth_view = create_depth_view(&device, config.width, config.height);
-        let renderer = GpuRenderer::new_with_materials(
+        let mut renderer = GpuRenderer::new_with_materials(
             device,
             queue,
             &self.scene,
             config.format,
             self.materials,
         );
+        if self.show_triggers {
+            renderer.update_trigger_wireframes(&self.scene, &self.region_visibility);
+        }
 
         window.request_redraw();
         self.state = Some(WindowState {
@@ -1761,9 +1937,34 @@ impl<'options> ViewerApp<'options> {
             _ => {}
         }
 
+        let (transitions, trigger_visual_changed) = self
+            .region_visibility
+            .update_eye(self.camera.eye().to_array());
+        if !transitions.is_empty() {
+            for tr in &transitions {
+                let region_name = self
+                    .scene
+                    .region_names
+                    .get(tr.region_index)
+                    .map_or("?", String::as_str);
+                eprintln!(
+                    "Region '{}' {:?} ({:?}) -> {}",
+                    region_name,
+                    tr.action,
+                    tr.event,
+                    if tr.now_active { "active" } else { "inactive" }
+                );
+            }
+        }
+
         let Some(state) = &mut self.state else {
             return;
         };
+        if trigger_visual_changed && self.show_triggers {
+            state
+                .renderer
+                .update_trigger_wireframes(&self.scene, &self.region_visibility);
+        }
 
         if let Some(anim) = &mut self.animation
             && anim.advance(dt)
@@ -1815,6 +2016,8 @@ impl<'options> ViewerApp<'options> {
             [state.config.width, state.config.height],
             self.diagnostic_mode,
             self.elapsed_time,
+            &self.region_visibility,
+            self.show_triggers,
         );
         state.renderer.queue.submit(Some(encoder.finish()));
         output.present();
@@ -1824,10 +2027,11 @@ impl<'options> ViewerApp<'options> {
             if diagnostics.timing.elapsed >= std::time::Duration::from_secs(1) {
                 diagnostics.report(
                     state,
-                    &self.scene.model_name,
+                    &self.scene,
                     &self.camera,
                     self.diagnostic_mode,
                     self.level_stats,
+                    &self.region_visibility,
                 );
             }
         }
@@ -1888,7 +2092,13 @@ impl<'options> ViewerApp<'options> {
     }
 
     fn inspect_camera(&self) {
-        print_center_inspection(&self.camera, &self.scene, self.materials, self.provenance);
+        print_center_inspection_with_regions(
+            &self.camera,
+            &self.scene,
+            self.materials,
+            self.provenance,
+            &self.region_visibility,
+        );
     }
 
     fn window_title(&self) -> String {
@@ -1918,7 +2128,29 @@ pub fn print_center_inspection(
     materials: &MaterialSettings,
     provenance: &SceneProvenance,
 ) {
-    let Some(hit) = camera.pick_center(scene) else {
+    print_center_inspection_with_regions(
+        camera,
+        scene,
+        materials,
+        provenance,
+        &RegionVisibility::All,
+    );
+}
+
+/// Report the nearest visible center-ray hit filtered by `visibility`.
+pub fn print_center_inspection_with_regions(
+    camera: &Camera,
+    scene: &SceneData,
+    materials: &MaterialSettings,
+    provenance: &SceneProvenance,
+    visibility: &RegionVisibility,
+) {
+    let Some(hit) = pick_scene_filtered(
+        scene,
+        camera.eye().to_array(),
+        camera.forward().to_array(),
+        |_, batch| visibility.is_batch_visible(batch.region_index),
+    ) else {
         eprintln!("Inspection center ray missed scene geometry");
         return;
     };
@@ -2014,6 +2246,18 @@ impl ApplicationHandler for ViewerApp<'_> {
                                     && let Some(state) = &self.state
                                 {
                                     state.window.set_title(&self.window_title());
+                                }
+                                self.request_redraw();
+                            }
+                            KeyCode::KeyT if !event.repeat => {
+                                self.show_triggers = !self.show_triggers;
+                                if self.show_triggers
+                                    && let Some(state) = &mut self.state
+                                {
+                                    state.renderer.update_trigger_wireframes(
+                                        &self.scene,
+                                        &self.region_visibility,
+                                    );
                                 }
                                 self.request_redraw();
                             }

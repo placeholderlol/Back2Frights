@@ -44,8 +44,10 @@ pub use placement::{
     PropertyValue, placement_matrix_to_d3d9,
 };
 pub use regions::{
-    AreaTriggerVolume, LevelRegionSpec, RegionAction, RegionController, RegionError, RegionGraph,
-    RegionTransition,
+    AreaTriggerVolume, LevelRegionSpec, PIN_LEVEL_STARTUP, PIN_REGION_CREATE_DATA,
+    PIN_REGION_CRITICAL_LOAD, PIN_REGION_LOAD, PIN_REGION_REF_LOAD, PIN_REGION_REF_UNLOAD,
+    PIN_REGION_UNLOAD, PIN_TRIGGER_ENTER, PIN_TRIGGER_EXIT, RegionAction, RegionController,
+    RegionError, RegionGraph, RegionTransition, TriggerEvent, TriggerRegionLink,
 };
 
 fn u16_le(bytes: &[u8]) -> u16 {

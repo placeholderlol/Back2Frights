@@ -6,9 +6,10 @@ use back2frights_viewer::{
     CameraMode, CameraOptions, DEFAULT_HEIGHT, DEFAULT_PITCH_DEG, DEFAULT_WIDTH, DEFAULT_YAW_DEG,
     HunkSelector, LevelLoadOptions, SceneData, SceneSource, list_sources_from_packfile,
     material::DiagnosticMode,
+    regions::{RegionRenderOptions, RegionVisibility},
     renderer::{
-        Camera, OrbitOptions, SceneCounts, WindowOptions, print_center_inspection,
-        render_offscreen_with_stats_at_time, run_window_with_render_options,
+        Camera, OrbitOptions, SceneCounts, WindowOptions, print_center_inspection_with_regions,
+        render_offscreen_with_region_options, run_window_with_render_options,
     },
     scene::SceneRenderData,
     write_png,
@@ -109,6 +110,23 @@ struct Cli {
     /// With --level, also follow EntityLevelRegion references to load child region hunks
     #[arg(long, requires = "level")]
     all_regions: bool,
+
+    /// With --level, load child regions and switch visibility via EntityAreaTrigger volumes
+    #[arg(long, requires = "level")]
+    trigger_regions: bool,
+
+    /// With --level, load and show only the comma-separated region names or indices
+    #[arg(
+        long,
+        requires = "level",
+        value_delimiter = ',',
+        conflicts_with = "trigger_regions"
+    )]
+    regions: Vec<String>,
+
+    /// With --level, render color-coded EntityAreaTrigger OBB wireframes (toggle in window with T)
+    #[arg(long, requires = "level")]
+    show_triggers: bool,
 
     /// Name of the RenderModelTemplate to display in single-model mode
     #[arg(long)]
@@ -319,6 +337,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             extra,
             locale: Some(cli.locale),
             all_regions: cli.all_regions,
+            trigger_regions: cli.trigger_regions,
+            regions: cli.regions.clone(),
         };
         let (scene, stats, render_data) = if cli.legacy_materials {
             let (scene, stats) = SceneData::from_level_packfile(&cli.packfile, &options)?;
@@ -327,7 +347,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             SceneData::from_level_packfile_with_states(&cli.packfile, &options)?
         };
         eprintln!(
-            "Loaded level '{}' (hunks={}, regions={}, region_models={}, placed_instances={}, unique_models={}, batches={}, textures={}, center={:?}, radius={:.3})",
+            "Loaded level '{}' (hunks={}, regions={}, region_models={}, placed_instances={}, unique_models={}, batches={}, textures={}, triggers={}, center={:?}, radius={:.3})",
             scene.model_name,
             stats.hunks_loaded,
             stats.regions_loaded,
@@ -336,6 +356,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             stats.unique_models_used,
             scene.batches.len(),
             scene.textures.len(),
+            scene.region_graph.as_ref().map_or(0, |g| g.triggers.len()),
             scene.center,
             scene.radius
         );
@@ -387,6 +408,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         mut animation,
         ..
     } = render_data;
+    let region_options = RegionRenderOptions {
+        trigger_regions: cli.trigger_regions,
+        explicit_regions: cli.regions,
+        show_triggers: cli.show_triggers,
+    };
+    let initial_visibility =
+        RegionVisibility::from_scene_and_options(&scene, &region_options, camera.eye().to_array())?;
 
     if cli.list_clips {
         let summaries = animation
@@ -418,12 +446,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     if cli.inspect {
-        print_center_inspection(&camera, &scene, &materials, &provenance);
+        print_center_inspection_with_regions(
+            &camera,
+            &scene,
+            &materials,
+            &provenance,
+            &initial_visibility,
+        );
     }
 
     if let Some(screenshot_path) = cli.screenshot {
         let started = cli.diagnostics.then(Instant::now);
-        let (rgba, stats) = render_offscreen_with_stats_at_time(
+        let (rgba, stats) = render_offscreen_with_region_options(
             &scene,
             cli.width,
             cli.height,
@@ -431,6 +465,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             &materials,
             diagnostic_mode,
             cli.time,
+            &region_options,
         )?;
         if let Some(started) = started {
             let SceneCounts {
@@ -438,9 +473,20 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 triangles,
                 vertices,
                 textures,
-            } = SceneCounts::from_scene(&scene);
+            } = SceneCounts::from_scene_with_visibility(&scene, &initial_visibility);
+            let region_info = if !scene.region_names.is_empty()
+                && initial_visibility.active_regions().is_some()
+            {
+                format!(
+                    " active_regions={}/{}",
+                    initial_visibility.active_region_count(scene.region_names.len()),
+                    scene.region_names.len()
+                )
+            } else {
+                String::new()
+            };
             eprintln!(
-                "Offscreen render_ms={:.2} view={} viewport={}x{} draws={draws} triangles={triangles} vertices={vertices} textures={textures} uploaded_textures={} texture_bytes={} pipelines={} material_bindings={}",
+                "Offscreen render_ms={:.2} view={} viewport={}x{} draws={draws} triangles={triangles} vertices={vertices} textures={textures} uploaded_textures={} texture_bytes={} pipelines={} material_bindings={}{region_info}",
                 started.elapsed().as_secs_f64() * 1_000.0,
                 diagnostic_mode.name(),
                 cli.width,
@@ -486,6 +532,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 level_stats,
                 time_sec: cli.time,
                 animation,
+                regions: region_options,
             },
         )?;
     }
