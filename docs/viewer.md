@@ -81,10 +81,13 @@ cargo run --locked -p back2frights-viewer -- \
 
 Pass `--max-frames <N>` to exit automatically after `N` rendered frames (useful for smoke tests).
 
-### Rendering and diagnostics
+### Rendering, lighting, animation, and diagnostics
 
-The default viewer maps each model draw's PC queue, cull selector, dynamic lighting flag (`0x0400`), and `.fxo` shader technique (`Standard`, `UvAnim`, `Sky`, `Specular`, `WaterWii`) to cached `wgpu` states and WGSL shader paths. The geometry assembler keeps distinct states apart, applies the runtime `diffuseColour` override (`[1, 1, 1, 1]`), and preserves local bounds on blended draws for camera-depth sorting. Dynamically lit and specular draws use the viewer's preview lighting; original fog, dynamic point/SH lights, and regional visibility remain open.
+The default viewer maps each model draw's PC queue, cull selector, dynamic lighting flag (`0x0400`), and `.fxo` shader technique (`Standard`, `UvAnim`, `Sky`, `Specular`, `WaterWii`) to cached `wgpu` states and WGSL shader paths. Level scenes automatically load `EntityStaticLevelDescriptor` defaults (L2 spherical harmonics lighting, up to 3 dynamic lights, view-Z distance fog, camera-following skyboxes, and `_Skewing` animated prop parameters), apply 6-plane AABB frustum culling, and support trigger-driven region visibility.
 
+- `--clip <NAME_OR_INDEX>` / `--list-clips`: play back or list embedded `RenderModelTemplate` skeletal animation clips on single models (use **Space** to pause/resume and **[** / **]** to cycle clips in a live window).
+- `--trigger-regions` / `--regions <A,B,...>` / `--show-triggers`: switch visible regions via `EntityAreaTrigger` volumes, isolate named regions, or toggle OBB trigger wireframes (**T** in a live window).
+- `--no-fog` / `--studio-light` / `--no-cull`: disable original PC distance fog, switch to the former studio preview light, or disable 6-plane AABB frustum culling for before/after comparisons.
 - `--legacy-materials` selects the former uniform cutout state and batching for comparisons.
 - `--time <SECONDS>` sets the shader animation timestamp (used directly for offscreen captures, or as the starting time for live windows where animated water and scrolling UVs advance continuously).
 - `--view` selects `lit`, `unlit`, `normals`, `batches`, `vertex-colors`, `uv`, `depth`, `missing-textures`, or `blend`. Diagnostic colors retain the selected material's coverage and compositing.
