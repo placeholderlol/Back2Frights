@@ -220,6 +220,10 @@ impl CutscenePlayer {
         self.audio_stream_file.as_deref()
     }
 
+    pub fn audio_hash(&self) -> u32 {
+        self.timeline.description.audio_hash
+    }
+
     /// Evaluate the cutscene at `time_sec`, updating all actor vertices in `scene` and returning
     /// `(frame_state, camera_pose, dirty_scene_batch_indices)`.
     pub fn apply_at_time(

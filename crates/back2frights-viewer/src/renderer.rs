@@ -2863,9 +2863,11 @@ impl<'options> ViewerApp<'options> {
         if let Some(cutscene) = &mut self.cutscene {
             if !self.cutscene_audio_started {
                 self.cutscene_audio_started = true;
-                if let Some(filename) = cutscene.audio_stream_file()
-                    && let Some(path) = self.audio.resolve_stream_file(filename)
-                {
+                let audio_path = cutscene
+                    .audio_stream_file()
+                    .and_then(|filename| self.audio.resolve_stream_file(filename))
+                    .or_else(|| self.audio.resolve_by_audio_hash(cutscene.audio_hash()));
+                if let Some(path) = audio_path {
                     self.audio.play_file(&path);
                 }
             }

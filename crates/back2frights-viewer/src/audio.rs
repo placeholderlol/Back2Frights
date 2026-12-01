@@ -44,6 +44,33 @@ impl AudioPlayer {
         None
     }
 
+    /// Fallback resolver when the cutscene's `SqueakStream` descriptor wasn't loaded in the
+    /// current hunk set: matches `<2-char-prefix><top-6-hex-of-audio-hash>.raw` (case-insensitive),
+    /// e.g. `0x4359b47b` -> `E34359b4.raw`.
+    pub fn resolve_by_audio_hash(&self, audio_hash: u32) -> Option<PathBuf> {
+        if audio_hash == 0 {
+            return None;
+        }
+        let dir = self.sound_dir.as_ref()?;
+        let suffix = format!("{:06x}.raw", audio_hash >> 8);
+        let entries = std::fs::read_dir(dir).ok()?;
+        let mut matches: Vec<PathBuf> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                if name.ends_with(&suffix) {
+                    let path = entry.path();
+                    if path.is_file() {
+                        return Some(path);
+                    }
+                }
+                None
+            })
+            .collect();
+        matches.sort();
+        matches.into_iter().next()
+    }
+
     /// Stop any currently playing audio stream.
     pub fn stop(&mut self) {
         if let Some(mut child) = self.active_child.take() {
